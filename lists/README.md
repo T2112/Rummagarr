@@ -2,7 +2,7 @@
 
 ## Main custom list
 
-https://raw.githubusercontent.com/T2112/lidarr-soulseek/main/lists/lidarr-custom-list.json
+https://raw.githubusercontent.com/T2112/Rummagarr/main/lists/lidarr-custom-list.json
 
 Curated popular / widely recorded artists across rock, pop, hip-hop, country, jazz, blues, metal, R&B/soul, electronic, folk, punk, indie, reggae, Latin, funk, classical, goth, emo, women artists, game soundtracks, electro-swing, and more.
 
@@ -14,7 +14,7 @@ Curated popular / widely recorded artists across rock, pop, hip-hop, country, ja
 
 ## Festival list (Woodstock + Qlimax + Ozzfest)
 
-https://raw.githubusercontent.com/T2112/lidarr-soulseek/main/lists/festivals-woodstock-qlimax-ozzfest.json
+The festival file is not in this repository. The old raw address (`lists/festivals-woodstock-qlimax-ozzfest.json` on T2112/lidarr-soulseek, and the same path on [T2112/Rummagarr](https://github.com/T2112/Rummagarr)) returns 404 because that file was removed. Published lists are in [lists/](https://github.com/T2112/Rummagarr/tree/main/lists).
 
 Separate import list of musicians, DJs, and groups that played:
 - Woodstock 1969, 1994, and 1999
@@ -25,7 +25,7 @@ About 457 MusicBrainz artists after resolving official lineups. A handful of loc
 
 ## Safer add settings
 
-Lidarr → Settings → Import Lists → + → Custom List → paste either URL.
+Lidarr → Settings → Import Lists → + → Custom List → paste the main custom list URL above. The festival file is not published here, so there is no second URL to paste.
 
 Recommended:
 - Monitor: **Latest Album** (or First Album)
@@ -37,4 +37,4 @@ Lidarr skips artists already in your library. Adding hundreds of artists with "a
 
 Files in this folder / project:
 - `lidarr-custom-list.json` / `artists.txt` / `artists-by-genre.txt`
-- `festivals-woodstock-qlimax-ozzfest.json` / festival artists text
+- The festival list is not in this folder. `festivals-woodstock-qlimax-ozzfest.json` was removed.
