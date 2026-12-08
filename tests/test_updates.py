@@ -173,27 +173,11 @@ def test_skip_version_is_remembered_until_a_newer_release(tmp_path):
         store.close()
 
 
-def test_update_check_tries_rummagarr_then_the_previous_repository():
+def test_update_check_uses_the_rummagarr_release():
     from updater import RELEASE_API_URLS
 
-    assert RELEASE_API_URLS[0].endswith("/T2112/rummagarr/releases/latest")
-    assert RELEASE_API_URLS[1].endswith("/T2112/lidarr-soulseek/releases/latest")
+    assert RELEASE_API_URLS == ("https://api.github.com/repos/T2112/Rummagarr/releases/latest",)
     seen = []
-
-    def missing_new_name(request: httpx.Request) -> httpx.Response:
-        seen.append(str(request.url))
-        if "rummagarr" in str(request.url):
-            return httpx.Response(404, json={"message": "Not Found"})
-        return httpx.Response(200, json=_payload("v1.5.0"))
-
-    with httpx.Client(transport=httpx.MockTransport(missing_new_name)) as client:
-        status = check_for_update("1.4.0", client=client)
-    assert seen[0].startswith("https://api.github.com/repos/T2112/rummagarr/")
-    assert "lidarr-soulseek" in seen[1]
-    assert status.latest == "1.5.0"
-    assert status.error is None
-
-    seen.clear()
 
     def published(request: httpx.Request) -> httpx.Response:
         seen.append(str(request.url))
@@ -201,18 +185,19 @@ def test_update_check_tries_rummagarr_then_the_previous_repository():
 
     with httpx.Client(transport=httpx.MockTransport(published)) as client:
         status = check_for_update("1.4.0", client=client)
-    assert len(seen) == 1
-    assert "rummagarr" in seen[0]
+    assert seen == ["https://api.github.com/repos/T2112/Rummagarr/releases/latest"]
     assert status.latest == "1.6.0"
+    assert status.error is None
 
-    def both_missing(request: httpx.Request) -> httpx.Response:
+    def missing(request: httpx.Request) -> httpx.Response:
         seen.append(str(request.url))
         return httpx.Response(404, json={"message": "Not Found"})
 
     seen.clear()
-    with httpx.Client(transport=httpx.MockTransport(both_missing)) as client:
+    with httpx.Client(transport=httpx.MockTransport(missing)) as client:
         status = check_for_update("1.4.0", client=client)
-    assert len(seen) == 2
+    assert seen == ["https://api.github.com/repos/T2112/Rummagarr/releases/latest"]
+    assert "lidarr-soulseek" not in "".join(seen)
     assert "No GitHub release" in (status.error or "")
 
     def limited(request: httpx.Request) -> httpx.Response:
@@ -223,11 +208,12 @@ def test_update_check_tries_rummagarr_then_the_previous_repository():
     with httpx.Client(transport=httpx.MockTransport(limited)) as client:
         status = check_for_update("1.4.0", client=client)
     assert len(seen) == 1
+    assert "T2112/Rummagarr" in seen[0]
     assert status.error == "GitHub rate limit reached. Try again in a little while."
 
 
 def test_update_client_follows_a_renamed_repository_redirect(monkeypatch):
-    """GitHub 301s a renamed repo to /repositories/<id>. The checker follows it.
+    """A 301 from T2112/Rummagarr is followed. The previous repository name is not requested.
 
     Confirmed against api.github.com on 2026-10-27: GET
     /repos/github/gh-cli/releases/latest returned 301 to
@@ -241,9 +227,7 @@ def test_update_client_follows_a_renamed_repository_redirect(monkeypatch):
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         seen.append(url)
-        if "/T2112/rummagarr/releases/latest" in url:
-            return httpx.Response(404, json={"message": "Not Found"})
-        if "/T2112/lidarr-soulseek/releases/latest" in url:
+        if "/T2112/Rummagarr/releases/latest" in url:
             return httpx.Response(
                 301,
                 headers={"Location": "https://api.github.com/repositories/1/releases/latest"},
@@ -271,8 +255,8 @@ def test_update_client_follows_a_renamed_repository_redirect(monkeypatch):
     assert status.error is None
     assert status.latest == "1.19.2"
     assert status.asset_name == "Rummagarr-Setup-1.19.2.exe"
-    assert any("/T2112/rummagarr/" in url for url in seen)
-    assert any("/T2112/lidarr-soulseek/" in url for url in seen)
+    assert any("/T2112/Rummagarr/" in url for url in seen)
+    assert not any("lidarr-soulseek" in url for url in seen)
     assert any(url.endswith("/repositories/1/releases/latest") for url in seen)
 
 

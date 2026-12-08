@@ -184,7 +184,7 @@ def test_unverified_update_shows_the_blocked_error_and_does_not_launch(desktop, 
     desktop.update()
     assert shown
     assert "could not be verified" in shown[0][1]
-    assert "https://github.com/T2112/rummagarr/releases/latest" in shown[0][1]
+    assert "https://github.com/T2112/Rummagarr/releases/latest" in shown[0][1]
     assert launched == []
     assert desktop._download_progress is None
     assert "could not be verified" in desktop.notice_var.get()

@@ -73,7 +73,7 @@ That checksum comes from the same GitHub release as the installer. It verifies i
 - `desktop_app.py` is the window. The worker searches, downloads, and talks to Lidarr.
 - Config, the database, and `rummagarr.log` stay in `%LOCALAPPDATA%\Rummagarr`. A config that already names `lidarr-soulseek.log` keeps that file.
 - Bridge mode (`lidarr_bridge.py`) serves Torznab and a qBittorrent 2.11.2-compatible API on this PC.
-- The installed app updates itself from GitHub Releases on this repository. The check still tries the previous API address if needed, and the client follows a redirect. The installer runs only after its SHA-256 matches the checksum on that release.
+- The installed app updates itself from GitHub Releases on T2112/Rummagarr. The client follows a redirect if GitHub moves the repository. The installer runs only after its SHA-256 matches the checksum on that release.
 - Pull requests and pushes to `main` run the tests and upload `Rummagarr-Setup-<version>.exe` as a workflow artifact. A `v<version>` tag publishes that installer and `Rummagarr-Setup-<version>.exe.sha256`. The release job refuses to publish when that checksum is missing or does not match the installer.
 
 ## Changelog and issues

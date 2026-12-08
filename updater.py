@@ -22,16 +22,12 @@ from process_launch import popen_hidden
 
 log = logging.getLogger("rummagarr.updater")
 
-# Try T2112/rummagarr first. Until that GitHub repo exists, it 404s and the
-# previous repository still serves the release. After the rename, GitHub 301s
-# the old URL to /repositories/<id>/...; the client follows that redirect.
-# Either order works, before or after the rename.
-RELEASE_API_URLS = (
-    "https://api.github.com/repos/T2112/rummagarr/releases/latest",
-    "https://api.github.com/repos/T2112/lidarr-soulseek/releases/latest",
-)
-LATEST_RELEASE_URL = RELEASE_API_URLS[0]
-RELEASES_PAGE_URL = "https://github.com/T2112/rummagarr/releases/latest"
+# T2112/Rummagarr is the public repository. This URL returns the latest release
+# directly. If GitHub renames the repository, the client follows that redirect.
+# The previous name only redirects to this same repository, so it is not requested.
+LATEST_RELEASE_URL = "https://api.github.com/repos/T2112/Rummagarr/releases/latest"
+RELEASE_API_URLS = (LATEST_RELEASE_URL,)
+RELEASES_PAGE_URL = "https://github.com/T2112/Rummagarr/releases/latest"
 # Shown when the installer cannot be checked. The address is the manual download.
 UPDATE_BLOCKED_MESSAGE = (
     "The update was blocked because it could not be verified. "
@@ -258,7 +254,7 @@ def parse_release(
     except ValueError as exc:
         raise UpdateError(f"Could not compare versions: {exc}") from exc
     published = version_text(tag)
-    page = str(payload.get("html_url") or f"https://github.com/T2112/rummagarr/releases/tag/{tag}")
+    page = str(payload.get("html_url") or f"https://github.com/T2112/Rummagarr/releases/tag/{tag}")
     notes = str(payload.get("body") or "").strip()
     assets = _asset_map(payload)
     names = installer_names_for(published)
@@ -338,8 +334,8 @@ def check_for_update(
 ) -> UpdateStatus:
     """GET the latest release. Network and API failures become ``status.error``.
 
-    The new repository name is tried first. A 404 there tries the previous
-    repository. Any other failure stops, so a rate limit is not hidden.
+    The request uses T2112/Rummagarr. A redirect is followed. Any failure other
+    than a missing release stops, so a rate limit is not hidden behind a second name.
     """
     if installed is None:
         installed = running_installed()
