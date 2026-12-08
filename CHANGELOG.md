@@ -6,7 +6,7 @@ All notable changes to this project are documented here.
 
 ### Changed
 
-- Source, docs, packaging filenames, the default log, and the logon task use the name Rummagarr. The public GitHub repository is https://github.com/T2112/Rummagarr. GitHub redirects the previous address. Help → Check for updates tries https://api.github.com/repos/T2112/rummagarr/releases/latest first, then https://api.github.com/repos/T2112/lidarr-soulseek/releases/latest, and follows a redirect from either one.
+- Source, docs, packaging filenames, the default log, and the logon task use the name Rummagarr. The public GitHub repository is https://github.com/T2112/Rummagarr. GitHub redirects the previous address. Help → Check for updates tries https://api.github.com/repos/T2112/Rummagarr/releases/latest first, then https://api.github.com/repos/T2112/lidarr-soulseek/releases/latest, and follows a redirect from either one.
 - A new config writes `rummagarr.log`. A config that already names `lidarr-soulseek.log` keeps that file, and a config with no log setting keeps an existing `lidarr-soulseek.log` beside it. Backups store the log as `rummagarr.log` and still restore a zip member named `lidarr-soulseek.log`. Settings, the Soulseek login, and the sync list stay in `%LOCALAPPDATA%\Rummagarr` (or `~/.rummagarr`). The first launch still copies them from `%LOCALAPPDATA%\Lidarr Soulseek` or `~/.lidarr-soulseek` when the Rummagarr folder has no config yet.
 - The Windows logon task is `RummagarrWorker`. `register-task.ps1` removes `LidarrSoulseekWorker` when it registers the new task. `uninstall.ps1` removes both. `RUMMAGARR_HOME` and `RUMMAGARR_CONFIG` override the data folder and the config file. `LIDARR_SLSK_HOME` and `LIDARR_SLSK_CONFIG` still apply when the new names are unset.
 - The installer id and the program mutex are unchanged, so this setup replaces the existing install instead of sitting beside it, and a running copy still closes for the upgrade.
@@ -37,7 +37,7 @@ All notable changes to this project are documented here.
 ### Changed
 
 - New releases publish `Rummagarr-Setup-<version>.exe` only. Check for updates still installs an older setup file when that is the one attached to a release. The installer id is unchanged, so an older install upgrades in place, and settings are still copied from the previous data folder.
-- Help → Check for updates and the README use https://github.com/T2112/rummagarr. If that repository is not published yet, the update check tries https://github.com/T2112/lidarr-soulseek.
+- Help → Check for updates and the README use https://github.com/T2112/Rummagarr (published then as T2112/rummagarr). If that repository is not published yet, the update check tries https://github.com/T2112/lidarr-soulseek.
 
 ## [1.18.3] — 2026-10-16
 

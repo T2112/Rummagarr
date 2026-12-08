@@ -9,6 +9,8 @@ Rummagarr is a Windows desktop app that fills Lidarr's missing albums and tracks
 
 **Version 1.20.0.** The public repository is [T2112/Rummagarr](https://github.com/T2112/Rummagarr).
 
+**Names.** Rummagarr is the product. This repository was formerly T2112/lidarr-soulseek (old URLs redirect). The sister project Shellmason lives at [T2112/Shellmason](https://github.com/T2112/Shellmason) (formerly ps-gui-builder).
+
 [Sponsor Rummagarr](https://github.com/sponsors/T2112) · [Latest release](https://github.com/T2112/Rummagarr/releases/latest) · [Issues](https://github.com/T2112/Rummagarr/issues)
 
 ## What it is
@@ -95,8 +97,12 @@ Unblock-File .\Rummagarr-Setup-<version>.exe
 
 The installed app checks GitHub Releases when it opens. **Help → Check for updates** runs that check immediately. Config, the database, and the log live in `%LOCALAPPDATA%\Rummagarr\`.
 
-A custom Lidarr import list of MusicBrainz IDs is at  
+A custom Lidarr import list of about 1058 artists (as of 2026-12-08) is at  
 https://raw.githubusercontent.com/T2112/Rummagarr/main/lists/lidarr-custom-list.json
+
+## Contributing / ownership
+
+`lists/lidarr-custom-list.json` is maintained by Thomas's home-lab automation. Everything else (code, this README, and releases) goes through normal pull requests.
 
 ## Help
 

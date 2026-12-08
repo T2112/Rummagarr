@@ -8,6 +8,26 @@ from pathlib import Path
 from changelog_notes import changelog_section
 
 ROOT = Path(__file__).resolve().parents[1]
+_FORMER_REPO = "T2112/lidarr-soulseek"
+
+
+def _assert_former_repo_name_is_plain_text_once(readme: str) -> None:
+    """Allow the former repo name once, as plain text in the Names note."""
+    marker = "**Names.**"
+    assert marker in readme
+    names_note = readme.split(marker, 1)[1].split("\n\n", 1)[0]
+    sentence = f"This repository was formerly {_FORMER_REPO} (old URLs redirect)."
+    assert sentence in names_note
+    assert names_note.count(_FORMER_REPO) == 1
+    assert readme.count(_FORMER_REPO) == 1
+    assert readme.lower().count(_FORMER_REPO.lower()) == 1
+    assert f"[{_FORMER_REPO}]" not in readme
+    lowered = readme.lower()
+    assert "github.com/t2112/lidarr-soulseek" not in lowered
+    assert "githubusercontent.com/t2112/lidarr-soulseek" not in lowered
+    assert "/repos/t2112/lidarr-soulseek" not in lowered
+    assert re.search(r"\[[^\]]*\]\([^)]*lidarr-soulseek", readme, re.IGNORECASE) is None
+    assert re.search(r"https?://\S*lidarr-soulseek", readme, re.IGNORECASE) is None
 
 
 def test_funding_file_points_at_the_github_sponsor():
@@ -36,7 +56,7 @@ def test_readme_is_written_for_someone_new():
     assert "Unblock-File" in text
     assert "https://github.com/T2112/Rummagarr/issues" in text
     assert "The public repository is [T2112/Rummagarr](https://github.com/T2112/Rummagarr)." in text
-    assert "T2112/lidarr-soulseek" not in text
+    _assert_former_repo_name_is_plain_text_once(text)
     assert "private repository" not in text.lower()
     head, legal = text.split("## Legal", 1)
     assert "Only download music you have the rights to" not in head
