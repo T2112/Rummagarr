@@ -4,6 +4,10 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Security
+
+- Help → Check for updates fails closed. The installer must match `Rummagarr-Setup-<version>.exe.sha256` from the same GitHub release. If that checksum is missing, cannot be fetched, cannot be parsed, or does not match the download, the update stops: the file is deleted, the installer is not started, and the app says the update was blocked because it could not be verified. The checksum checks that the file matches the release (integrity). It does not prove who published it (authenticity). The installer is not code-signed.
+
 ### Changed
 
 - Source, docs, packaging filenames, the default log, and the logon task use the name Rummagarr. The public GitHub repository is https://github.com/T2112/Rummagarr. GitHub redirects the previous address. Help → Check for updates tries https://api.github.com/repos/T2112/Rummagarr/releases/latest first, then https://api.github.com/repos/T2112/lidarr-soulseek/releases/latest, and follows a redirect from either one.

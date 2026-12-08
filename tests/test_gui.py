@@ -147,6 +147,50 @@ def test_window_shows_version_and_update_actions(desktop):
     assert desktop._update_prompt is None
 
 
+def test_unverified_update_shows_the_blocked_error_and_does_not_launch(desktop, monkeypatch):
+    from updater import UPDATE_BLOCKED_MESSAGE, UpdateError
+
+    launched = []
+    shown = []
+
+    def fail(*_args, **_kwargs):
+        raise UpdateError(UPDATE_BLOCKED_MESSAGE, blocked=True)
+
+    class _InlineThread:
+        def __init__(self, target, name=None, daemon=None):
+            self._target = target
+
+        def start(self):
+            self._target()
+
+    monkeypatch.setattr("desktop_app.download_verified", fail)
+    monkeypatch.setattr("desktop_app.launch_installer", lambda path: launched.append(path))
+    monkeypatch.setattr("desktop_app.threading.Thread", _InlineThread)
+    monkeypatch.setattr(
+        "desktop_app.messagebox.showerror",
+        lambda title, message, **_kwargs: shown.append((title, message)),
+    )
+    status = UpdateStatus(
+        current="1.4.0",
+        latest="1.5.0",
+        newer=True,
+        can_install=True,
+        asset_name="Rummagarr-Setup-1.5.0.exe",
+        asset_url="https://example.test/Rummagarr-Setup-1.5.0.exe",
+        asset_size=4,
+        checksum_url=None,
+    )
+    desktop._begin_download(status)
+    desktop.update()
+    assert shown
+    assert "could not be verified" in shown[0][1]
+    assert "https://github.com/T2112/rummagarr/releases/latest" in shown[0][1]
+    assert launched == []
+    assert desktop._download_progress is None
+    assert "could not be verified" in desktop.notice_var.get()
+    assert not desktop._shutting_down
+
+
 def _buttons(widget):
     from tkinter import ttk
 

@@ -3,12 +3,16 @@ from __future__ import annotations
 import hashlib
 import threading
 import time
+from pathlib import Path
 
 import httpx
 
 from control import WorkerControl
 from state import JobStore
+
 from updater import (
+    RELEASES_PAGE_URL,
+    UPDATE_BLOCKED_MESSAGE,
     UpdateError,
     check_for_update,
     download_verified,
@@ -45,7 +49,14 @@ def test_version_comparison_is_numeric():
         raise AssertionError("words are not a version")
 
 
-def _payload(tag: str = "v1.5.0", *, with_installer: bool = True, size: int = 11, notes: str = "Fixed a stall.") -> dict:
+def _payload(
+    tag: str = "v1.5.0",
+    *,
+    with_installer: bool = True,
+    with_checksum: bool = True,
+    size: int = 11,
+    notes: str = "Fixed a stall.",
+) -> dict:
     name = f"LidarrSoulseek-Setup-{tag[1:]}.exe"
     assets = [
         {"name": "source.zip", "browser_download_url": "https://example.test/source.zip", "size": 4},
@@ -59,13 +70,14 @@ def _payload(tag: str = "v1.5.0", *, with_installer: bool = True, size: int = 11
                 "size": size,
             },
         )
-        assets.append(
-            {
-                "name": name + ".sha256",
-                "browser_download_url": f"https://example.test/{name}.sha256",
-                "size": 80,
-            }
-        )
+        if with_checksum:
+            assets.append(
+                {
+                    "name": name + ".sha256",
+                    "browser_download_url": f"https://example.test/{name}.sha256",
+                    "size": 80,
+                }
+            )
     return {
         "tag_name": tag,
         "html_url": f"https://github.com/T2112/lidarr-soulseek/releases/tag/{tag}",
@@ -282,7 +294,7 @@ def test_check_reports_rate_limit_and_network_errors():
     assert "No GitHub release" in (status.error or "")
 
 
-def test_download_checks_size_and_sha256(tmp_path):
+def test_download_checks_size_and_sha256(tmp_path, caplog):
     body = b"installer-bytes"
     digest = hashlib.sha256(body).hexdigest()
     name = "LidarrSoulseek-Setup-1.5.0.exe"
@@ -310,16 +322,22 @@ def test_download_checks_size_and_sha256(tmp_path):
             return httpx.Response(200, text=("a" * 64) + f"  {name}\n")
         return httpx.Response(200, content=body)
 
+    caplog.set_level("ERROR", logger="rummagarr.updater")
     wrong = tmp_path / "wrong.exe"
+    wrong.write_bytes(b"previous-installer")
     with httpx.Client(transport=httpx.MockTransport(bad_hash)) as client:
         try:
             download_verified(status, wrong, client=client)
         except UpdateError as exc:
-            assert "checksum" in str(exc).lower()
+            assert exc.blocked
+            assert str(exc) == UPDATE_BLOCKED_MESSAGE
+            assert RELEASES_PAGE_URL in str(exc)
         else:
             raise AssertionError("bad checksum should fail")
-    assert not wrong.exists()
+    assert wrong.read_bytes() == b"previous-installer"
     assert not wrong.with_name(wrong.name + ".part").exists()
+    assert any("does not match" in record.message for record in caplog.records)
+    assert any("Deleted unverified download" in record.message for record in caplog.records)
 
     short = parse_release(_payload(size=99), current="1.4.0", skipped=None, installed=True, platform="nt")
     with httpx.Client(transport=httpx.MockTransport(ok)) as client:
@@ -336,12 +354,143 @@ def test_verify_installer_accepts_a_matching_file(tmp_path):
     path.write_bytes(b"abc")
     digest = hashlib.sha256(b"abc").hexdigest()
     verify_installer(path, 3, digest)
+    verify_installer(path, 3, digest.upper())
     try:
         verify_installer(path, 4, digest)
     except UpdateError as exc:
         assert "4" in str(exc)
     else:
         raise AssertionError("wrong size should fail")
+    for missing in (None, "", "abc", "g" * 64):
+        try:
+            verify_installer(path, 3, missing)
+        except UpdateError as exc:
+            assert not exc.blocked
+            assert "checksum" in str(exc).lower()
+        else:
+            raise AssertionError("missing or malformed checksum should fail")
+
+
+def _installed(payload: dict):
+    return parse_release(payload, current="1.4.0", skipped=None, installed=True, platform="nt")
+
+
+def _assert_blocked(exc: UpdateError) -> None:
+    assert exc.blocked
+    assert str(exc) == UPDATE_BLOCKED_MESSAGE
+    assert "could not be verified" in str(exc)
+    assert RELEASES_PAGE_URL in str(exc)
+
+
+def test_missing_checksum_stops_and_removes_a_partial_download(tmp_path, caplog):
+    caplog.set_level("ERROR", logger="rummagarr.updater")
+    status = _installed(_payload(with_checksum=False, size=4))
+    assert status.can_install
+    assert status.checksum_url is None
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(200, content=b"should-not-download")
+
+    dest = tmp_path / "Rummagarr-Setup-1.5.0.exe"
+    partial = dest.with_name(dest.name + ".part")
+    partial.write_bytes(b"stale-unverified")
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        try:
+            download_verified(status, dest, client=client)
+        except UpdateError as exc:
+            _assert_blocked(exc)
+        else:
+            raise AssertionError("missing checksum should stop")
+    assert seen == []
+    assert not dest.exists()
+    assert not partial.exists()
+    assert any("no checksum" in record.message for record in caplog.records)
+    assert any("Deleted unverified download" in record.message for record in caplog.records)
+
+
+def test_malformed_checksum_stops_and_removes_the_download(tmp_path, caplog):
+    caplog.set_level("ERROR", logger="rummagarr.updater")
+    body = b"installer-bytes"
+    status = _installed(_payload(size=len(body)))
+    for bad in ("", "not-a-digest\n", "sha256:abcd\n"):
+        try:
+            parse_sha256_text(bad)
+        except UpdateError as exc:
+            assert "SHA-256" in str(exc)
+        else:
+            raise AssertionError("malformed checksum text should fail")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith(".sha256"):
+            return httpx.Response(200, text="not-a-digest\n")
+        return httpx.Response(200, content=body)
+
+    dest = tmp_path / (status.asset_name or "setup.exe")
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        try:
+            download_verified(status, dest, client=client)
+        except UpdateError as exc:
+            _assert_blocked(exc)
+        else:
+            raise AssertionError("malformed checksum should stop")
+    assert not dest.exists()
+    assert not dest.with_name(dest.name + ".part").exists()
+    assert any("not a SHA-256" in record.message for record in caplog.records)
+    assert any("Deleted unverified download" in record.message for record in caplog.records)
+
+
+def test_checksum_fetch_failure_stops_and_removes_the_download(tmp_path, caplog):
+    caplog.set_level("ERROR", logger="rummagarr.updater")
+    body = b"installer-bytes"
+    status = _installed(_payload(size=len(body)))
+
+    def offline(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith(".sha256"):
+            raise httpx.ConnectError("offline")
+        return httpx.Response(200, content=body)
+
+    dest = tmp_path / (status.asset_name or "setup.exe")
+    with httpx.Client(transport=httpx.MockTransport(offline)) as client:
+        try:
+            download_verified(status, dest, client=client)
+        except UpdateError as exc:
+            _assert_blocked(exc)
+        else:
+            raise AssertionError("checksum fetch failure should stop")
+    assert not dest.exists()
+    assert not dest.with_name(dest.name + ".part").exists()
+    assert any("Could not fetch the release checksum" in record.message for record in caplog.records)
+
+    caplog.clear()
+
+    def http_error(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith(".sha256"):
+            return httpx.Response(500, text="unavailable")
+        return httpx.Response(200, content=body)
+
+    other = tmp_path / "other.exe"
+    with httpx.Client(transport=httpx.MockTransport(http_error)) as client:
+        try:
+            download_verified(status, other, client=client)
+        except UpdateError as exc:
+            _assert_blocked(exc)
+        else:
+            raise AssertionError("checksum HTTP failure should stop")
+    assert not other.exists()
+    assert not other.with_name(other.name + ".part").exists()
+    assert any("HTTP 500" in record.message for record in caplog.records)
+
+
+def test_release_workflow_publishes_a_checksum_for_every_installer():
+    workflow = (Path(__file__).resolve().parents[1] / ".github" / "workflows" / "windows-installer.yml").read_text(
+        encoding="utf-8"
+    )
+    assert 'sha256sum "Rummagarr-Setup-${version}.exe" > "Rummagarr-Setup-${version}.exe.sha256"' in workflow
+    assert 'sha256sum -c "Rummagarr-Setup-${version}.exe.sha256"' in workflow
+    assert '"${asset}.sha256"' in workflow
+    assert "Refusing to publish" in workflow
 
 
 def test_installer_launch_is_a_silent_upgrade(tmp_path):

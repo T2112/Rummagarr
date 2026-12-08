@@ -80,7 +80,12 @@ jobs:
           (
             cd dist
             sha256sum "Rummagarr-Setup-${version}.exe" > "Rummagarr-Setup-${version}.exe.sha256"
+            sha256sum -c "Rummagarr-Setup-${version}.exe.sha256"
           )
+          if [ ! -s "${asset}.sha256" ]; then
+            echo "Refusing to publish ${asset} without a SHA-256 checksum." >&2
+            exit 1
+          fi
           notes_file=$(mktemp)
           python3 scripts/release_notes.py --version "$version" > "$notes_file"
           if gh release view "$tag" >/dev/null 2>&1; then

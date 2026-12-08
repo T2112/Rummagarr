@@ -22,7 +22,8 @@ def install_instructions(version: str) -> str:
         "\n"
         f"Download Rummagarr-Setup-{version}.exe and run it. The first window asks for the Lidarr URL, API key, and Soulseek login.\n"
         "\n"
-        f"Rummagarr-Setup-{version}.exe.sha256 is the installer checksum.\n"
+        f"Rummagarr-Setup-{version}.exe.sha256 is the SHA-256 checksum of the installer. "
+        "The in-app update checks that file and stops if it is missing or does not match.\n"
         "\n"
         "ffmpeg is separate if you want FLAC converted to MP3: winget install Gyan.FFmpeg."
     )

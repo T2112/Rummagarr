@@ -63,6 +63,7 @@ from user_browse import BrowseCache, ShareIndex, is_wanted, missing_needles, pro
 from main import setup_logging
 from status_ui import DEFAULT_RECENT_LIMIT, RECENT_LIMITS, normalize_recent_limit
 from updater import (
+    UpdateError,
     UpdateStatus,
     check_for_update,
     download_verified,
@@ -6638,9 +6639,18 @@ class DesktopApp(tk.Tk):
                 folder = Path(tempfile.mkdtemp(prefix="rummagarr-update-"))
                 dest = folder / (status.asset_name or "Rummagarr-Setup.exe")
                 download_verified(status, dest, on_progress=on_progress)
+            except UpdateError as exc:
+                if exc.blocked:
+                    log.error("Update blocked and the installer was not started: %s", exc)
+                else:
+                    log.error("Update was not installed: %s", exc)
+                failed = exc
+                self._post(lambda failed=failed: self._download_failed(failed))
+                return
             except Exception as exc:
                 log.exception("Update download failed")
-                self._post(lambda: self._download_failed(exc))
+                failed = exc
+                self._post(lambda failed=failed: self._download_failed(failed))
                 return
             self._post(lambda: self._download_ready(dest))
 

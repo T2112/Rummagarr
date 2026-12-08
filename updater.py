@@ -7,6 +7,7 @@ from source only reports that a newer release exists.
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import subprocess
 import sys
@@ -18,6 +19,8 @@ import httpx
 from config_loader import app_version
 from process_launch import popen_hidden
 
+log = logging.getLogger("rummagarr.updater")
+
 # Try T2112/rummagarr first. Until that GitHub repo exists, it 404s and the
 # previous repository still serves the release. After the rename, GitHub 301s
 # the old URL to /repositories/<id>/...; the client follows that redirect.
@@ -28,6 +31,12 @@ RELEASE_API_URLS = (
 )
 LATEST_RELEASE_URL = RELEASE_API_URLS[0]
 RELEASES_PAGE_URL = "https://github.com/T2112/rummagarr/releases/latest"
+# Shown when the installer cannot be checked. The address is the manual download.
+UPDATE_BLOCKED_MESSAGE = (
+    "The update was blocked because it could not be verified. "
+    "Download the installer yourself from "
+    f"{RELEASES_PAGE_URL}"
+)
 SKIPPED_UPDATE_META = "skipped_update_version"
 # New releases publish Rummagarr-Setup only. LidarrSoulseek-Setup is still
 # accepted when an older release is the one GitHub returns.
@@ -36,7 +45,15 @@ INSTALLER_PREFIX = INSTALLER_PREFIXES[0]
 
 
 class UpdateError(Exception):
-    """The check or the download could not be completed."""
+    """The check or the download could not be completed.
+
+    ``blocked`` means checksum verification failed. The installer must not run.
+    The message is the plain text the app shows.
+    """
+
+    def __init__(self, message: str, *, blocked: bool = False) -> None:
+        super().__init__(message)
+        self.blocked = blocked
 
 
 @dataclass(frozen=True, order=True)
@@ -375,14 +392,32 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _blocked(reason: str) -> UpdateError:
+    log.error("Update blocked because it could not be verified: %s", reason)
+    return UpdateError(UPDATE_BLOCKED_MESSAGE, blocked=True)
+
+
+def _remove_unverified(path: Path) -> None:
+    if not path.exists():
+        return
+    try:
+        path.unlink()
+    except OSError:
+        log.exception("Could not delete unverified download %s", path)
+        return
+    log.error("Deleted unverified download %s", path)
+
+
 def verify_installer(path: Path, expected_size: int, expected_sha256: str | None) -> None:
+    """Require the published size and a SHA-256 digest. A missing checksum fails."""
     size = path.stat().st_size
     if size != expected_size:
         raise UpdateError(f"Download is {size} bytes, but the release says {expected_size}.")
-    if not expected_sha256:
-        return
+    digest = (expected_sha256 or "").strip().lower()
+    if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+        raise UpdateError("The release has no usable SHA-256 checksum for this installer.")
     actual = sha256_file(path)
-    if actual != expected_sha256.lower():
+    if actual != digest:
         raise UpdateError("Download checksum does not match the release.")
 
 
@@ -393,7 +428,13 @@ def download_verified(
     client: httpx.Client | None = None,
     on_progress=None,
 ) -> Path:
-    """Download the installer, then check its size and SHA-256 when one was published."""
+    """Download the installer and require a matching SHA-256.
+
+    The update stops when the checksum is missing, cannot be fetched, cannot
+    be parsed, or does not match the file. The partial download is deleted.
+    A path is returned only after the checksum matches, and this function
+    does not launch the installer.
+    """
     if not status.asset_url or not status.asset_name or status.asset_size is None:
         raise UpdateError("This release has no installer to download.")
     own_client = client is None
@@ -402,22 +443,27 @@ def download_verified(
     dest.parent.mkdir(parents=True, exist_ok=True)
     partial = dest.with_name(dest.name + ".part")
     try:
+        if not status.checksum_url:
+            raise _blocked("The release has no checksum for the installer.")
         _download(client, status.asset_url, partial, on_progress)
-        checksum = None
-        if status.checksum_url:
-            checksum = _download_text(client, status.checksum_url)
-            checksum = parse_sha256_text(checksum)
-        verify_installer(partial, status.asset_size, checksum)
+        digest = _published_checksum(client, status)
+        try:
+            verify_installer(partial, status.asset_size, digest)
+        except UpdateError as exc:
+            if str(exc).startswith("Download is "):
+                log.error("Update stopped, installer not started: %s", exc)
+                raise
+            raise _blocked(str(exc)) from exc
         partial.replace(dest)
         return dest
     except UpdateError:
-        partial.unlink(missing_ok=True)
+        _remove_unverified(partial)
         raise
     except httpx.HTTPError as exc:
-        partial.unlink(missing_ok=True)
+        _remove_unverified(partial)
         raise UpdateError("Could not download the installer.") from exc
     except OSError as exc:
-        partial.unlink(missing_ok=True)
+        _remove_unverified(partial)
         raise UpdateError(f"Could not save the installer: {exc}") from exc
     finally:
         if own_client:
@@ -447,10 +493,26 @@ def _download(client: httpx.Client, url: str, dest: Path, on_progress) -> None:
 
 
 def _download_text(client: httpx.Client, url: str) -> str:
-    response = client.get(url, follow_redirects=True, timeout=30.0, headers=github_headers())
+    try:
+        response = client.get(url, follow_redirects=True, timeout=30.0, headers=github_headers())
+    except httpx.HTTPError as exc:
+        raise UpdateError("Could not fetch the release checksum.") from exc
     if response.status_code != 200:
-        raise UpdateError("Could not download the release checksum. The update was not installed.")
+        raise UpdateError(f"Could not fetch the release checksum (HTTP {response.status_code}).")
     return response.text
+
+
+def _published_checksum(client: httpx.Client, status: UpdateStatus) -> str:
+    if not status.checksum_url:
+        raise _blocked("The release has no checksum for the installer.")
+    try:
+        text = _download_text(client, status.checksum_url)
+    except UpdateError as exc:
+        raise _blocked(str(exc)) from exc
+    try:
+        return parse_sha256_text(text)
+    except UpdateError as exc:
+        raise _blocked(str(exc)) from exc
 
 
 def installer_launch_args(path: Path) -> list[str]:
