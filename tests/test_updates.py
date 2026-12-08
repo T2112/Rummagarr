@@ -14,15 +14,18 @@ from updater import (
     RELEASES_PAGE_URL,
     UPDATE_BLOCKED_MESSAGE,
     UpdateError,
+    UpdateStatus,
     check_for_update,
     download_verified,
     installer_launch_args,
+    is_github_download_url,
     is_newer,
     load_skipped_update,
     parse_release,
     parse_sha256_text,
     parse_version,
     prompt_kind,
+    recheck_installer,
     remember_skipped_update,
     verify_installer,
     wait_for_worker_stop,
@@ -49,6 +52,10 @@ def test_version_comparison_is_numeric():
         raise AssertionError("words are not a version")
 
 
+def _asset_url(tag: str, name: str) -> str:
+    return f"https://github.com/T2112/Rummagarr/releases/download/{tag}/{name}"
+
+
 def _payload(
     tag: str = "v1.5.0",
     *,
@@ -66,7 +73,7 @@ def _payload(
             0,
             {
                 "name": name,
-                "browser_download_url": f"https://example.test/{name}",
+                "browser_download_url": _asset_url(tag, name),
                 "size": size,
             },
         )
@@ -74,7 +81,7 @@ def _payload(
             assets.append(
                 {
                     "name": name + ".sha256",
-                    "browser_download_url": f"https://example.test/{name}.sha256",
+                    "browser_download_url": _asset_url(tag, name + ".sha256"),
                     "size": 80,
                 }
             )
@@ -96,14 +103,14 @@ def test_rummagarr_installer_is_preferred_and_the_old_name_still_installs():
         0,
         {
             "name": "Rummagarr-Setup-1.5.0.exe",
-            "browser_download_url": "https://example.test/Rummagarr-Setup-1.5.0.exe",
+            "browser_download_url": _asset_url("v1.5.0", "Rummagarr-Setup-1.5.0.exe"),
             "size": 11,
         },
     )
     both["assets"].append(
         {
             "name": "Rummagarr-Setup-1.5.0.exe.sha256",
-            "browser_download_url": "https://example.test/Rummagarr-Setup-1.5.0.exe.sha256",
+            "browser_download_url": _asset_url("v1.5.0", "Rummagarr-Setup-1.5.0.exe.sha256"),
             "size": 80,
         }
     )
@@ -246,7 +253,7 @@ def test_update_client_follows_a_renamed_repository_redirect(monkeypatch):
             0,
             {
                 "name": "Rummagarr-Setup-1.19.2.exe",
-                "browser_download_url": "https://example.test/Rummagarr-Setup-1.19.2.exe",
+                "browser_download_url": _asset_url("v1.19.2", "Rummagarr-Setup-1.19.2.exe"),
                 "size": 11,
             },
         )
@@ -314,7 +321,8 @@ def test_download_checks_size_and_sha256(tmp_path, caplog):
     dest = tmp_path / name
     with httpx.Client(transport=httpx.MockTransport(ok)) as client:
         saved = download_verified(status, dest, client=client)
-    assert saved.read_bytes() == body
+    assert saved.path.read_bytes() == body
+    assert saved.sha256 == digest
     assert parse_sha256_text(f"sha256:{digest}") == digest
 
     def bad_hash(request: httpx.Request) -> httpx.Response:
@@ -340,13 +348,16 @@ def test_download_checks_size_and_sha256(tmp_path, caplog):
     assert any("Deleted unverified download" in record.message for record in caplog.records)
 
     short = parse_release(_payload(size=99), current="1.4.0", skipped=None, installed=True, platform="nt")
+    short_dest = tmp_path / "short.exe"
     with httpx.Client(transport=httpx.MockTransport(ok)) as client:
         try:
-            download_verified(short, tmp_path / "short.exe", client=client)
+            download_verified(short, short_dest, client=client)
         except UpdateError as exc:
             assert "99" in str(exc)
         else:
             raise AssertionError("size mismatch should fail")
+    assert not short_dest.exists()
+    assert not short_dest.with_name(short_dest.name + ".part").exists()
 
 
 def test_verify_installer_accepts_a_matching_file(tmp_path):
@@ -488,9 +499,203 @@ def test_release_workflow_publishes_a_checksum_for_every_installer():
         encoding="utf-8"
     )
     assert 'sha256sum "Rummagarr-Setup-${version}.exe" > "Rummagarr-Setup-${version}.exe.sha256"' in workflow
-    assert 'sha256sum -c "Rummagarr-Setup-${version}.exe.sha256"' in workflow
+    assert 'sha256sum -c "Rummagarr-Setup-${version}.exe.sha256"' not in workflow
     assert '"${asset}.sha256"' in workflow
     assert "Refusing to publish" in workflow
+    assert "gh release download" in workflow
+    assert "does not match its checksum" in workflow
+    publish = workflow.split("echo \"Published Rummagarr-Setup on ${tag}\"", 1)[0]
+    assert "gh release download" not in publish
+
+
+def test_checksum_accepts_crlf_uppercase_and_extra_lines(tmp_path):
+    body = b"installer-bytes"
+    digest = hashlib.sha256(body).hexdigest()
+    text = "\r\n" + digest.upper() + "  setup.exe\r\n" + ("b" * 64) + "  other.exe\r\n"
+    assert parse_sha256_text(text) == digest
+    assert parse_sha256_text(digest.upper() + "\r\n") == digest
+    status = _installed(_payload(size=len(body)))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith(".sha256"):
+            return httpx.Response(200, text=text)
+        return httpx.Response(200, content=body)
+
+    dest = tmp_path / "crlf.exe"
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        saved = download_verified(status, dest, client=client)
+    assert saved.sha256 == digest
+    assert saved.path.read_bytes() == body
+
+
+def test_timeout_and_unexpected_errors_delete_the_partial(tmp_path):
+    body = b"installer-bytes"
+    status = _installed(_payload(size=len(body)))
+
+    def timeout(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith(".sha256"):
+            raise httpx.ReadTimeout("timed out", request=request)
+        return httpx.Response(200, content=body)
+
+    dest = tmp_path / "timeout.exe"
+    with httpx.Client(transport=httpx.MockTransport(timeout)) as client:
+        try:
+            download_verified(status, dest, client=client)
+        except UpdateError as exc:
+            _assert_blocked(exc)
+        else:
+            raise AssertionError("timeout should stop")
+    assert not dest.exists()
+    assert not dest.with_name(dest.name + ".part").exists()
+
+    def boom(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith(".sha256"):
+            raise RuntimeError("boom")
+        return httpx.Response(200, content=body)
+
+    other = tmp_path / "boom.exe"
+    with httpx.Client(transport=httpx.MockTransport(boom)) as client:
+        try:
+            download_verified(status, other, client=client)
+        except RuntimeError as exc:
+            assert str(exc) == "boom"
+        else:
+            raise AssertionError("unexpected errors should propagate")
+    assert not other.exists()
+    assert not other.with_name(other.name + ".part").exists()
+
+
+def test_non_github_download_urls_are_refused(tmp_path):
+    assert is_github_download_url(_asset_url("v1.20.0", "Rummagarr-Setup-1.20.0.exe"))
+    assert is_github_download_url("https://objects.githubusercontent.com/github-production-release-asset/1")
+    assert is_github_download_url("https://release-assets.githubusercontent.com/github-production-release-asset/1?sp=r")
+    assert not is_github_download_url("http://github.com/T2112/Rummagarr/releases/download/v1.20.0/a.exe")
+    assert not is_github_download_url("https://example.test/a.exe")
+    assert not is_github_download_url("https://github.com.evil.test/a.exe")
+    assert not is_github_download_url("https://evil.github.com/a.exe")
+    assert not is_github_download_url("https://user:pass@github.com/a.exe")
+
+    foreign = _payload()
+    foreign["assets"][0]["browser_download_url"] = "https://example.test/LidarrSoulseek-Setup-1.5.0.exe"
+    parsed = parse_release(foreign, current="1.4.0", skipped=None, installed=True, platform="nt")
+    assert not parsed.can_install
+    assert parsed.asset_url is None
+    assert "GitHub download" in (parsed.error or "")
+
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(200, content=b"nope")
+
+    crafted = UpdateStatus(
+        current="1.4.0",
+        latest="1.5.0",
+        newer=True,
+        can_install=True,
+        asset_name="Rummagarr-Setup-1.5.0.exe",
+        asset_url="https://example.test/Rummagarr-Setup-1.5.0.exe",
+        asset_size=4,
+        checksum_url=_asset_url("v1.5.0", "Rummagarr-Setup-1.5.0.exe.sha256"),
+    )
+    dest = tmp_path / "foreign.exe"
+    partial = dest.with_name(dest.name + ".part")
+    partial.write_bytes(b"stale")
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        try:
+            download_verified(crafted, dest, client=client)
+        except UpdateError as exc:
+            _assert_blocked(exc)
+        else:
+            raise AssertionError("non-GitHub URL should be refused")
+    assert seen == []
+    assert not dest.exists()
+    assert not partial.exists()
+
+
+def test_asset_redirects_stay_on_github_hosts(tmp_path):
+    body = b"installer-bytes"
+    digest = hashlib.sha256(body).hexdigest()
+    status = _installed(_payload(size=len(body)))
+    seen: list[str] = []
+
+    def allowed(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.host)
+        host = request.url.host
+        if host == "github.com" and request.url.path.endswith(".sha256"):
+            return httpx.Response(302, headers={"Location": "https://objects.githubusercontent.com/checksum"})
+        if host == "objects.githubusercontent.com":
+            return httpx.Response(200, text=f"{digest}  setup.exe\n")
+        if host == "github.com":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://release-assets.githubusercontent.com/installer?sp=r"},
+            )
+        if host == "release-assets.githubusercontent.com":
+            return httpx.Response(200, content=body)
+        raise AssertionError(host)
+
+    dest = tmp_path / "redirect.exe"
+    with httpx.Client(transport=httpx.MockTransport(allowed)) as client:
+        saved = download_verified(status, dest, client=client)
+    assert saved.path.read_bytes() == body
+    assert "objects.githubusercontent.com" in seen
+    assert "release-assets.githubusercontent.com" in seen
+
+    def evil(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        if request.url.host == "github.com" and not request.url.path.endswith(".sha256"):
+            return httpx.Response(302, headers={"Location": "https://example.test/evil.exe"})
+        return httpx.Response(200, text=f"{digest}  setup.exe\n")
+
+    seen.clear()
+    bad = tmp_path / "evil.exe"
+    with httpx.Client(transport=httpx.MockTransport(evil)) as client:
+        try:
+            download_verified(status, bad, client=client)
+        except UpdateError as exc:
+            _assert_blocked(exc)
+        else:
+            raise AssertionError("redirect off GitHub should stop")
+    assert not any("example.test" in url for url in seen)
+    assert not bad.exists()
+    assert not bad.with_name(bad.name + ".part").exists()
+
+
+def test_recheck_refuses_a_changed_installer_before_launch(tmp_path, monkeypatch):
+    import updater
+
+    body = b"installer-bytes"
+    digest = hashlib.sha256(body).hexdigest()
+    path = tmp_path / "setup.exe"
+    path.write_bytes(body)
+    launched = []
+    monkeypatch.setattr(updater, "launch_installer", lambda installer: launched.append(installer))
+    recheck_installer(path, digest)
+    updater.launch_installer(path)
+    assert launched == [path]
+    path.write_bytes(b"tampered-after-the-wait")
+    try:
+        recheck_installer(path, digest)
+        updater.launch_installer(path)
+    except UpdateError as exc:
+        _assert_blocked(exc)
+    else:
+        raise AssertionError("a changed installer must not launch")
+    assert launched == [path]
+    assert not path.exists()
+
+
+def test_notes_say_older_installs_still_run_the_old_updater():
+    from changelog_notes import install_instructions
+
+    notes = install_instructions("9.9.9")
+    assert "1.20.0" in notes
+    assert "old updater" in notes
+    changelog = (Path(__file__).resolve().parents[1] / "CHANGELOG.md").read_text(encoding="utf-8")
+    unreleased = changelog.split("## [1.20.0]", 1)[0]
+    assert "v1.20.0 and earlier" in unreleased
+    assert "old updater" in unreleased
 
 
 def test_installer_launch_is_a_silent_upgrade(tmp_path):

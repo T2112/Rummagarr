@@ -191,6 +191,29 @@ def test_unverified_update_shows_the_blocked_error_and_does_not_launch(desktop, 
     assert not desktop._shutting_down
 
 
+def test_changed_installer_is_not_launched_after_the_wait(desktop, monkeypatch, tmp_path):
+    import hashlib
+
+    from updater import UPDATE_BLOCKED_MESSAGE, VerifiedDownload
+
+    body = b"checked-installer"
+    path = tmp_path / "Rummagarr-Setup-1.5.0.exe"
+    path.write_bytes(b"tampered-after-the-wait")
+    launched = []
+    shown = []
+    monkeypatch.setattr("desktop_app.launch_installer", lambda installer: launched.append(installer))
+    monkeypatch.setattr(
+        "desktop_app.messagebox.showerror",
+        lambda title, message, **_kwargs: shown.append(message),
+    )
+    desktop._launch_update(VerifiedDownload(path, hashlib.sha256(body).hexdigest()))
+    assert launched == []
+    assert not path.exists()
+    assert shown == [UPDATE_BLOCKED_MESSAGE]
+    assert desktop.notice_var.get() == UPDATE_BLOCKED_MESSAGE
+    assert not desktop._shutting_down
+
+
 def _buttons(widget):
     from tkinter import ttk
 

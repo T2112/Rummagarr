@@ -65,11 +65,13 @@ from status_ui import DEFAULT_RECENT_LIMIT, RECENT_LIMITS, normalize_recent_limi
 from updater import (
     UpdateError,
     UpdateStatus,
+    VerifiedDownload,
     check_for_update,
     download_verified,
     launch_installer,
     load_skipped_update,
     prompt_kind,
+    recheck_installer,
     remember_skipped_update,
     versions_equal,
     wait_for_worker_stop,
@@ -6638,7 +6640,7 @@ class DesktopApp(tk.Tk):
             try:
                 folder = Path(tempfile.mkdtemp(prefix="rummagarr-update-"))
                 dest = folder / (status.asset_name or "Rummagarr-Setup.exe")
-                download_verified(status, dest, on_progress=on_progress)
+                verified = download_verified(status, dest, on_progress=on_progress)
             except UpdateError as exc:
                 if exc.blocked:
                     log.error("Update blocked and the installer was not started: %s", exc)
@@ -6652,7 +6654,7 @@ class DesktopApp(tk.Tk):
                 failed = exc
                 self._post(lambda failed=failed: self._download_failed(failed))
                 return
-            self._post(lambda: self._download_ready(dest))
+            self._post(lambda verified=verified: self._download_ready(verified))
 
         threading.Thread(target=work, name="update-download", daemon=True).start()
 
@@ -6674,7 +6676,7 @@ class DesktopApp(tk.Tk):
         self.notice_var.set(message)
         messagebox.showerror("Rummagarr", message, parent=self)
 
-    def _download_ready(self, dest: Path) -> None:
+    def _download_ready(self, verified: VerifiedDownload) -> None:
         if self._shutting_down:
             return
         progress = self._download_progress
@@ -6688,14 +6690,22 @@ class DesktopApp(tk.Tk):
             stopped = wait_for_worker_stop(self.worker.control, self._thread, timeout=25)
             if not stopped:
                 log.warning("Worker was still stopping; the installer will close the app")
-            self._post(lambda: self._launch_update(dest))
+            self._post(lambda verified=verified: self._launch_update(verified))
 
         threading.Thread(target=work, name="update-stop", daemon=True).start()
 
-    def _launch_update(self, dest: Path) -> None:
+    def _launch_update(self, verified: VerifiedDownload) -> None:
+        try:
+            recheck_installer(verified.path, verified.sha256)
+        except UpdateError as exc:
+            log.error("Update blocked before the installer was started: %s", exc)
+            self._close_progress()
+            self.notice_var.set(str(exc))
+            messagebox.showerror("Rummagarr", str(exc), parent=self)
+            return
         self._shutting_down = True
         try:
-            launch_installer(dest)
+            launch_installer(verified.path)
         except OSError as exc:
             log.exception("Could not start the installer")
             self._shutting_down = False

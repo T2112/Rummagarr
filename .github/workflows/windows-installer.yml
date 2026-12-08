@@ -80,7 +80,6 @@ jobs:
           (
             cd dist
             sha256sum "Rummagarr-Setup-${version}.exe" > "Rummagarr-Setup-${version}.exe.sha256"
-            sha256sum -c "Rummagarr-Setup-${version}.exe.sha256"
           )
           if [ ! -s "${asset}.sha256" ]; then
             echo "Refusing to publish ${asset} without a SHA-256 checksum." >&2
@@ -101,3 +100,33 @@ jobs:
               --target "${{ github.sha }}"
           fi
           echo "Published Rummagarr-Setup on ${tag}"
+      - name: Check the published installer against its checksum
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          version=$(tr -d '[:space:]' < VERSION)
+          tag="v${version}"
+          name="Rummagarr-Setup-${version}.exe"
+          work=$(mktemp -d)
+          gh release download "$tag" \
+            --pattern "$name" \
+            --pattern "${name}.sha256" \
+            --dir "$work" \
+            --clobber
+          if [ ! -s "$work/$name" ] || [ ! -s "$work/${name}.sha256" ]; then
+            echo "Published release is missing ${name} or its checksum." >&2
+            exit 1
+          fi
+          actual=$(sha256sum "$work/$name" | awk '{print tolower($1)}')
+          published=$(awk 'NR==1 {print tolower($1)}' "$work/${name}.sha256")
+          local_digest=$(awk 'NR==1 {print tolower($1)}' "dist/${name}.sha256")
+          if [ "$actual" != "$published" ] || [ "$actual" != "$local_digest" ]; then
+            echo "Published ${name} does not match its checksum." >&2
+            echo "downloaded ${actual}" >&2
+            echo "published ${published}" >&2
+            echo "local ${local_digest}" >&2
+            exit 1
+          fi
+          echo "Published ${name} matches ${actual}"
