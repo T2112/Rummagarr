@@ -2,7 +2,7 @@
 
 ## Main custom list
 
-https://raw.githubusercontent.com/T2112/lidarr-soulseek/main/lists/lidarr-custom-list.json
+https://raw.githubusercontent.com/T2112/Rummagarr/main/lists/lidarr-custom-list.json
 
 Curated popular / widely recorded artists across rock, pop, hip-hop, country, jazz, blues, metal, R&B/soul, electronic, folk, punk, indie, reggae, Latin, funk, classical, goth, emo, women artists, game soundtracks, electro-swing, and more.
 
@@ -12,7 +12,7 @@ Curated popular / widely recorded artists across rock, pop, hip-hop, country, ja
 
 ## Festival list (Woodstock + Qlimax + Ozzfest)
 
-The festival file is not in this repository. The old raw address (`lists/festivals-woodstock-qlimax-ozzfest.json` on T2112/lidarr-soulseek, and the same path on [T2112/Rummagarr](https://github.com/T2112/Rummagarr)) returns 404 because that file was removed. Published lists are in [lists/](https://github.com/T2112/Rummagarr/tree/main/lists).
+The festival file is not in this repository. `lists/festivals-woodstock-qlimax-ozzfest.json` was removed, so that path on [T2112/Rummagarr](https://github.com/T2112/Rummagarr) returns 404. Published lists are in [lists/](https://github.com/T2112/Rummagarr/tree/main/lists).
 
 Separate import list of musicians, DJs, and groups that played:
 - Woodstock 1969, 1994, and 1999
