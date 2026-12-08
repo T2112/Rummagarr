@@ -2,12 +2,33 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from changelog_notes import changelog_section, install_instructions
 from config_loader import LEGACY_HOME_DIR, LEGACY_WINDOWS_DIR
 
 ROOT = Path(__file__).resolve().parents[1]
+_FORMER_REPO = "T2112/lidarr-soulseek"
+
+
+def _assert_former_repo_name_is_plain_text_once(readme: str) -> None:
+    """Allow the former repo name once, as plain text in the Names note."""
+    marker = "**Names.**"
+    assert marker in readme
+    names_note = readme.split(marker, 1)[1].split("\n\n", 1)[0]
+    sentence = f"This repository was formerly {_FORMER_REPO} (old URLs redirect)."
+    assert sentence in names_note
+    assert names_note.count(_FORMER_REPO) == 1
+    assert readme.count(_FORMER_REPO) == 1
+    assert readme.lower().count(_FORMER_REPO.lower()) == 1
+    assert f"[{_FORMER_REPO}]" not in readme
+    lowered = readme.lower()
+    assert "github.com/t2112/lidarr-soulseek" not in lowered
+    assert "githubusercontent.com/t2112/lidarr-soulseek" not in lowered
+    assert "/repos/t2112/lidarr-soulseek" not in lowered
+    assert re.search(r"\[[^\]]*\]\([^)]*lidarr-soulseek", readme, re.IGNORECASE) is None
+    assert re.search(r"https?://\S*lidarr-soulseek", readme, re.IGNORECASE) is None
 
 
 def test_changelog_describes_the_progress_count_and_the_single_installer():
@@ -36,7 +57,7 @@ def test_build_and_workflow_do_not_publish_the_old_installer_name():
     assert "Rummagarr-Setup-*.exe" in workflow
     assert "Rummagarr-Setup-$version.exe" in script
     assert "https://github.com/T2112/Rummagarr" in readme
-    assert "T2112/lidarr-soulseek" not in readme
+    _assert_former_repo_name_is_plain_text_once(readme)
     assert "Lidarr Soulseek" not in readme
 
 

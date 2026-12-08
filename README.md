@@ -9,7 +9,7 @@ Rummagarr is a Windows desktop app that fills Lidarr's missing albums and tracks
 
 **Version 1.20.0.** The public repository is [T2112/Rummagarr](https://github.com/T2112/Rummagarr).
 
-**Names.** Rummagarr is the product. This repository was formerly [T2112/lidarr-soulseek](https://github.com/T2112/lidarr-soulseek); older URLs redirect here. The sister project Shellmason lives at [T2112/Shellmason](https://github.com/T2112/Shellmason) (formerly [ps-gui-builder](https://github.com/T2112/ps-gui-builder)).
+**Names.** Rummagarr is the product. This repository was formerly T2112/lidarr-soulseek (old URLs redirect). The sister project Shellmason lives at [T2112/Shellmason](https://github.com/T2112/Shellmason) (formerly ps-gui-builder).
 
 [Sponsor Rummagarr](https://github.com/sponsors/T2112) · [Latest release](https://github.com/T2112/Rummagarr/releases/latest) · [Issues](https://github.com/T2112/Rummagarr/issues)
 
