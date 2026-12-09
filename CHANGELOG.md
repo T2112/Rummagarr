@@ -4,12 +4,6 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
-### Security
-
-- Help → Check for updates fails closed. The installer must match `Rummagarr-Setup-<version>.exe.sha256` from the same GitHub release. If that checksum is missing, cannot be fetched, cannot be parsed, or does not match the download, the update stops: the file is deleted, the installer is not started, and the app says the update was blocked because it could not be verified. The checksum checks that the file matches the release (integrity). It does not prove who published it (authenticity). The installer is not code-signed.
-- Installed copies of v1.20.0 and earlier still run the old updater, which skips verification when a checksum is missing. This protection starts with the first release that includes this code. Those installs need one manual download of that setup.
-- A release stays a draft until the uploaded installer matches its checksum. It is published only after that check. Help → Check for updates reads the latest published release, so a draft is not offered. If the installer could not be started, a worker that was running is started again.
-
 ### Changed
 
 - Source, docs, packaging filenames, the default log, and the logon task use the name Rummagarr. The public GitHub repository is https://github.com/T2112/Rummagarr. GitHub redirects the previous address. Help → Check for updates asks https://api.github.com/repos/T2112/Rummagarr/releases/latest and follows a redirect. It does not call the previous repository name.
@@ -17,6 +11,20 @@ All notable changes to this project are documented here.
 - The Windows logon task is `RummagarrWorker`. `register-task.ps1` removes `LidarrSoulseekWorker` when it registers the new task. `uninstall.ps1` removes both. `RUMMAGARR_HOME` and `RUMMAGARR_CONFIG` override the data folder and the config file. `LIDARR_SLSK_HOME` and `LIDARR_SLSK_CONFIG` still apply when the new names are unset.
 - The installer id and the program mutex are unchanged, so this setup replaces the existing install instead of sitting beside it, and a running copy still closes for the upgrade.
 - Releases keep publishing `Rummagarr-Setup-<version>.exe` only. An installed 1.10.0 through 1.12.x looks for that file first, so it can update. A 1.9.4 or earlier install looks only for `LidarrSoulseek-Setup-<version>.exe`, which 1.19.0 stopped publishing. That install needs one manual download of the current setup.
+
+## [1.21.0] — 2026-12-09
+
+### Security
+
+- Help → Check for updates fails closed. The installer must match `Rummagarr-Setup-<version>.exe.sha256` from the same GitHub release. If that checksum is missing, cannot be fetched, cannot be parsed, or does not match the download, the update stops. The file is deleted and the installer is not started. The app says the update was blocked because it could not be verified, and links to the releases page for a manual download.
+- The downloaded installer is hashed again right before it is started. If the file changed while the worker was stopping, it is deleted and not started. A worker that was running is started again. If that thread is still stopping, the message says to click Start.
+- The installer is downloaded only over HTTPS from github.com, objects.githubusercontent.com, or release-assets.githubusercontent.com. A redirect to any other host is refused. A redirect while reading the release is followed only when it stays on api.github.com.
+- The checksum shows that the download is intact: the bytes match the file on that GitHub release. It does not show who made the installer. The installer is not code-signed.
+- Installed copies of v1.20.0 and earlier still run the old updater, which can skip a missing checksum. The checksum protection starts working only after they install 1.21.0. That install is a manual download of Rummagarr-Setup-1.21.0.exe.
+
+### Changed
+
+- A new release is created as a draft. The installer and its checksum are uploaded, then downloaded again and compared, and the release is published only after they match. A mismatch or a failed download leaves the release a draft. Check for updates reads the latest published release, so a draft is not offered. If that tag is already published, the workflow leaves the live release alone and fails instead of turning it back into a draft. Draft assets are downloaded with up to five tries, because they can take a moment to appear.
 
 ## [1.20.0] — 2026-11-15
 
