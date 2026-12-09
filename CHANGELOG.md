@@ -4,9 +4,15 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Security
+
+- Help → Check for updates fails closed. The installer must match `Rummagarr-Setup-<version>.exe.sha256` from the same GitHub release. If that checksum is missing, cannot be fetched, cannot be parsed, or does not match the download, the update stops: the file is deleted, the installer is not started, and the app says the update was blocked because it could not be verified. The checksum checks that the file matches the release (integrity). It does not prove who published it (authenticity). The installer is not code-signed.
+- Installed copies of v1.20.0 and earlier still run the old updater, which skips verification when a checksum is missing. This protection starts with the first release that includes this code. Those installs need one manual download of that setup.
+- A release stays a draft until the uploaded installer matches its checksum. It is published only after that check. Help → Check for updates reads the latest published release, so a draft is not offered. If the installer could not be started, a worker that was running is started again.
+
 ### Changed
 
-- Source, docs, packaging filenames, the default log, and the logon task use the name Rummagarr. The public GitHub repository is https://github.com/T2112/Rummagarr. GitHub redirects the previous address. Help → Check for updates tries https://api.github.com/repos/T2112/Rummagarr/releases/latest first, then https://api.github.com/repos/T2112/lidarr-soulseek/releases/latest, and follows a redirect from either one.
+- Source, docs, packaging filenames, the default log, and the logon task use the name Rummagarr. The public GitHub repository is https://github.com/T2112/Rummagarr. GitHub redirects the previous address. Help → Check for updates asks https://api.github.com/repos/T2112/Rummagarr/releases/latest and follows a redirect. It does not call the previous repository name.
 - A new config writes `rummagarr.log`. A config that already names `lidarr-soulseek.log` keeps that file, and a config with no log setting keeps an existing `lidarr-soulseek.log` beside it. Backups store the log as `rummagarr.log` and still restore a zip member named `lidarr-soulseek.log`. Settings, the Soulseek login, and the sync list stay in `%LOCALAPPDATA%\Rummagarr` (or `~/.rummagarr`). The first launch still copies them from `%LOCALAPPDATA%\Lidarr Soulseek` or `~/.lidarr-soulseek` when the Rummagarr folder has no config yet.
 - The Windows logon task is `RummagarrWorker`. `register-task.ps1` removes `LidarrSoulseekWorker` when it registers the new task. `uninstall.ps1` removes both. `RUMMAGARR_HOME` and `RUMMAGARR_CONFIG` override the data folder and the config file. `LIDARR_SLSK_HOME` and `LIDARR_SLSK_CONFIG` still apply when the new names are unset.
 - The installer id and the program mutex are unchanged, so this setup replaces the existing install instead of sitting beside it, and a running copy still closes for the upgrade.

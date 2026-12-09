@@ -53,6 +53,12 @@ If the file is blocked, unblock it in PowerShell from the folder that contains t
 Unblock-File .\Rummagarr-Setup-<version>.exe
 ```
 
+### Security and updates
+
+Help → Check for updates installs a newer release only after the download matches the SHA-256 file on that same GitHub release (`Rummagarr-Setup-<version>.exe.sha256`). The update fails closed. If the checksum is missing, cannot be fetched, cannot be parsed, or does not match, Rummagarr stops. It does not install the file or start it. It deletes the download and shows an error that the update was blocked because it could not be verified, with a link to the [releases page](https://github.com/T2112/Rummagarr/releases/latest) for a manual download.
+
+That checksum comes from the same GitHub release as the installer. It verifies integrity: the bytes match what the release published. It does not verify authenticity. The installer is not code-signed.
+
 ## Tech stack
 
 - Python and Tkinter on Windows
@@ -67,8 +73,8 @@ Unblock-File .\Rummagarr-Setup-<version>.exe
 - `desktop_app.py` is the window. The worker searches, downloads, and talks to Lidarr.
 - Config, the database, and `rummagarr.log` stay in `%LOCALAPPDATA%\Rummagarr`. A config that already names `lidarr-soulseek.log` keeps that file.
 - Bridge mode (`lidarr_bridge.py`) serves Torznab and a qBittorrent 2.11.2-compatible API on this PC.
-- The installed app updates itself from GitHub Releases on this repository. The check still tries the previous API address if needed, and the client follows a redirect.
-- Pull requests and pushes to `main` run the tests and upload `Rummagarr-Setup-<version>.exe` as a workflow artifact. A `v<version>` tag publishes that installer on the release.
+- The installed app updates itself from GitHub Releases on T2112/Rummagarr. The client follows a redirect if GitHub moves the repository. The installer runs only after its SHA-256 matches the checksum on that release.
+- Pull requests and pushes to `main` run the tests and upload `Rummagarr-Setup-<version>.exe` as a workflow artifact. A `v<version>` tag creates a draft release, uploads that installer and `Rummagarr-Setup-<version>.exe.sha256`, downloads those draft assets, and publishes the release only after they match. Check for updates reads the latest published release, which does not include drafts.
 
 ## Changelog and issues
 

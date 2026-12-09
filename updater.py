@@ -7,28 +7,45 @@ from source only reports that a newer release exists.
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
 from config_loader import app_version
 from process_launch import popen_hidden
 
-# Try T2112/rummagarr first. Until that GitHub repo exists, it 404s and the
-# previous repository still serves the release. After the rename, GitHub 301s
-# the old URL to /repositories/<id>/...; the client follows that redirect.
-# Either order works, before or after the rename.
-RELEASE_API_URLS = (
-    "https://api.github.com/repos/T2112/rummagarr/releases/latest",
-    "https://api.github.com/repos/T2112/lidarr-soulseek/releases/latest",
+log = logging.getLogger("rummagarr.updater")
+
+# T2112/Rummagarr is the public repository. This URL returns the latest published
+# release directly. Drafts are not included. If GitHub renames the repository,
+# a redirect that stays on api.github.com is followed. The previous name only
+# redirects to this same repository, so it is not requested.
+LATEST_RELEASE_URL = "https://api.github.com/repos/T2112/Rummagarr/releases/latest"
+RELEASE_API_URLS = (LATEST_RELEASE_URL,)
+RELEASES_PAGE_URL = "https://github.com/T2112/Rummagarr/releases/latest"
+# Shown when the installer cannot be checked. The address is the manual download.
+UPDATE_BLOCKED_MESSAGE = (
+    "The update was blocked because it could not be verified. "
+    "Download the installer yourself from "
+    f"{RELEASES_PAGE_URL}"
 )
-LATEST_RELEASE_URL = RELEASE_API_URLS[0]
-RELEASES_PAGE_URL = "https://github.com/T2112/rummagarr/releases/latest"
 SKIPPED_UPDATE_META = "skipped_update_version"
+# browser_download_url is https://github.com/.../releases/download/... and GitHub
+# redirects that to one of these content hosts. Asset downloads stay on this list.
+GITHUB_DOWNLOAD_HOSTS = frozenset(
+    {
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    }
+)
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 # New releases publish Rummagarr-Setup only. LidarrSoulseek-Setup is still
 # accepted when an older release is the one GitHub returns.
 INSTALLER_PREFIXES = ("Rummagarr-Setup-", "LidarrSoulseek-Setup-")
@@ -36,7 +53,15 @@ INSTALLER_PREFIX = INSTALLER_PREFIXES[0]
 
 
 class UpdateError(Exception):
-    """The check or the download could not be completed."""
+    """The check or the download could not be completed.
+
+    ``blocked`` means checksum verification failed. The installer must not run.
+    The message is the plain text the app shows.
+    """
+
+    def __init__(self, message: str, *, blocked: bool = False) -> None:
+        super().__init__(message)
+        self.blocked = blocked
 
 
 @dataclass(frozen=True, order=True)
@@ -180,6 +205,27 @@ def _asset_url(asset: dict) -> str:
     return str(url)
 
 
+def is_github_download_url(url: str) -> bool:
+    """True when ``url`` is HTTPS on a GitHub host that serves release assets."""
+    try:
+        parsed = urlparse((url or "").strip())
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    if parsed.username or parsed.password:
+        return False
+    if parsed.port not in (None, 443):
+        return False
+    host = (parsed.hostname or "").rstrip(".").lower()
+    return host in GITHUB_DOWNLOAD_HOSTS
+
+
+def _github_asset_url(url: str) -> str:
+    text = (url or "").strip()
+    return text if is_github_download_url(text) else ""
+
+
 def _asset_size(asset: dict) -> int | None:
     try:
         size = int(asset.get("size"))
@@ -209,7 +255,7 @@ def parse_release(
     except ValueError as exc:
         raise UpdateError(f"Could not compare versions: {exc}") from exc
     published = version_text(tag)
-    page = str(payload.get("html_url") or f"https://github.com/T2112/rummagarr/releases/tag/{tag}")
+    page = str(payload.get("html_url") or f"https://github.com/T2112/Rummagarr/releases/tag/{tag}")
     notes = str(payload.get("body") or "").strip()
     assets = _asset_map(payload)
     names = installer_names_for(published)
@@ -229,7 +275,10 @@ def parse_release(
             skipped_this = parse_version(skipped) == latest_version
         except ValueError:
             skipped_this = False
-    asset_url = _asset_url(installer) if installer else ""
+    raw_url = _asset_url(installer) if installer else ""
+    asset_url = _github_asset_url(raw_url)
+    raw_checksum = (_asset_url(checksum) or "") if checksum else ""
+    checksum_url = _github_asset_url(raw_checksum)
     asset_size = _asset_size(installer) if installer else None
     system = platform or os.name
     error = None
@@ -237,6 +286,8 @@ def parse_release(
     if installed and newer and not can_install:
         if installer is None:
             error = f"Release {tag} has no {' or '.join(names)} to install."
+        elif raw_url and not asset_url:
+            error = f"Release {tag} does not point at a GitHub download for {name}."
         elif not asset_url or asset_size is None:
             error = f"Release {tag} is missing the download size for {name}."
         elif system != "nt":
@@ -253,7 +304,7 @@ def parse_release(
         asset_name=name if installer else None,
         asset_url=asset_url or None,
         asset_size=asset_size,
-        checksum_url=(_asset_url(checksum) or None) if checksum else None,
+        checksum_url=checksum_url or None,
     )
 
 
@@ -284,15 +335,16 @@ def check_for_update(
 ) -> UpdateStatus:
     """GET the latest release. Network and API failures become ``status.error``.
 
-    The new repository name is tried first. A 404 there tries the previous
-    repository. Any other failure stops, so a rate limit is not hidden.
+    The request uses T2112/Rummagarr. A redirect is followed only when it stays
+    on api.github.com. Any failure other than a missing release stops, so a rate
+    limit is not hidden behind a second name.
     """
     if installed is None:
         installed = running_installed()
     urls = (url,) if url else RELEASE_API_URLS
     own_client = client is None
     if own_client:
-        client = httpx.Client(follow_redirects=True, headers=github_headers(), timeout=20.0)
+        client = httpx.Client(follow_redirects=False, headers=github_headers(), timeout=20.0)
     try:
         last = _error_status(current, "No GitHub release has been published yet.")
         for index, candidate in enumerate(urls):
@@ -315,6 +367,42 @@ def check_for_update(
             client.close()
 
 
+def _stays_on_api_github(url: str) -> bool:
+    try:
+        parsed = urlparse((url or "").strip())
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    if parsed.username or parsed.password:
+        return False
+    if parsed.port not in (None, 443):
+        return False
+    return (parsed.hostname or "").rstrip(".").lower() == "api.github.com"
+
+
+def _api_redirect_target(response: httpx.Response) -> str:
+    location = response.headers.get("location")
+    if not location:
+        raise UpdateError("GitHub redirected without a location.")
+    nxt = urljoin(str(response.url), location)
+    if not _stays_on_api_github(nxt):
+        raise UpdateError("The release check was redirected off api.github.com.")
+    return nxt
+
+
+def _get_release_response(client: httpx.Client, url: str) -> httpx.Response:
+    """GET release metadata. Redirects are followed only on api.github.com."""
+    current = url
+    for _hop in range(5):
+        response = client.get(current, follow_redirects=False, headers=github_headers(), timeout=20.0)
+        if response.status_code in _REDIRECT_STATUSES:
+            current = _api_redirect_target(response)
+            continue
+        return response
+    raise UpdateError("Too many redirects while checking for updates.")
+
+
 def _check_one_release(
     current: str,
     skipped: str | None,
@@ -325,7 +413,9 @@ def _check_one_release(
     url: str,
 ) -> UpdateStatus:
     try:
-        response = client.get(url, headers=github_headers(), timeout=20.0)
+        response = _get_release_response(client, url)
+    except UpdateError as exc:
+        return _error_status(current, str(exc))
     except httpx.HTTPError:
         return _error_status(current, "Could not reach GitHub to check for updates.")
     body = response.text
@@ -375,15 +465,41 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _blocked(reason: str) -> UpdateError:
+    log.error("Update blocked because it could not be verified: %s", reason)
+    return UpdateError(UPDATE_BLOCKED_MESSAGE, blocked=True)
+
+
+def _remove_unverified(path: Path) -> None:
+    if not path.exists():
+        return
+    try:
+        path.unlink()
+    except OSError:
+        log.exception("Could not delete unverified download %s", path)
+        return
+    log.error("Deleted unverified download %s", path)
+
+
 def verify_installer(path: Path, expected_size: int, expected_sha256: str | None) -> None:
+    """Require the published size and a SHA-256 digest. A missing checksum fails."""
     size = path.stat().st_size
     if size != expected_size:
         raise UpdateError(f"Download is {size} bytes, but the release says {expected_size}.")
-    if not expected_sha256:
-        return
+    digest = (expected_sha256 or "").strip().lower()
+    if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+        raise UpdateError("The release has no usable SHA-256 checksum for this installer.")
     actual = sha256_file(path)
-    if actual != expected_sha256.lower():
+    if actual != digest:
         raise UpdateError("Download checksum does not match the release.")
+
+
+@dataclass(frozen=True)
+class VerifiedDownload:
+    """An installer that matched the published SHA-256. ``sha256`` is lowercase."""
+
+    path: Path
+    sha256: str
 
 
 def download_verified(
@@ -392,65 +508,128 @@ def download_verified(
     *,
     client: httpx.Client | None = None,
     on_progress=None,
-) -> Path:
-    """Download the installer, then check its size and SHA-256 when one was published."""
+) -> VerifiedDownload:
+    """Download the installer and require a matching SHA-256.
+
+    The update stops when the checksum is missing, cannot be fetched, cannot
+    be parsed, or does not match the file, and when the download URL is not
+    HTTPS on a GitHub release host. Any failure deletes the partial download,
+    including timeouts and unexpected exceptions. A result is returned only
+    after the checksum matches. This function does not launch the installer.
+    """
     if not status.asset_url or not status.asset_name or status.asset_size is None:
         raise UpdateError("This release has no installer to download.")
     own_client = client is None
+    http = client
     if own_client:
-        client = httpx.Client(follow_redirects=True, headers=github_headers(), timeout=httpx.Timeout(30.0, read=300.0))
-    dest.parent.mkdir(parents=True, exist_ok=True)
+        http = httpx.Client(follow_redirects=False, headers=github_headers(), timeout=httpx.Timeout(30.0, read=300.0))
+    assert http is not None
     partial = dest.with_name(dest.name + ".part")
+    finished = False
     try:
-        _download(client, status.asset_url, partial, on_progress)
-        checksum = None
-        if status.checksum_url:
-            checksum = _download_text(client, status.checksum_url)
-            checksum = parse_sha256_text(checksum)
-        verify_installer(partial, status.asset_size, checksum)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if not status.checksum_url:
+            raise _blocked("The release has no checksum for the installer.")
+        if not is_github_download_url(status.asset_url) or not is_github_download_url(status.checksum_url):
+            raise _blocked("The download URL is not a GitHub release URL.")
+        _download(http, status.asset_url, partial, on_progress)
+        digest = _published_checksum(http, status)
+        try:
+            verify_installer(partial, status.asset_size, digest)
+        except UpdateError as exc:
+            if str(exc).startswith("Download is "):
+                log.error("Update stopped, installer not started: %s", exc)
+                raise
+            raise _blocked(str(exc)) from exc
         partial.replace(dest)
-        return dest
-    except UpdateError:
-        partial.unlink(missing_ok=True)
-        raise
+        finished = True
+        return VerifiedDownload(dest, digest)
     except httpx.HTTPError as exc:
-        partial.unlink(missing_ok=True)
         raise UpdateError("Could not download the installer.") from exc
     except OSError as exc:
-        partial.unlink(missing_ok=True)
         raise UpdateError(f"Could not save the installer: {exc}") from exc
     finally:
+        if not finished:
+            _remove_unverified(partial)
         if own_client:
-            client.close()
+            http.close()
+
+
+def _redirect_target(response: httpx.Response, location: str | None) -> str:
+    if not location:
+        raise UpdateError("GitHub redirected without a location.")
+    nxt = urljoin(str(response.url), location)
+    if not is_github_download_url(nxt):
+        raise _blocked("The download URL is not a GitHub release URL.")
+    return nxt
 
 
 def _download(client: httpx.Client, url: str, dest: Path, on_progress) -> None:
     timeout = httpx.Timeout(30.0, read=300.0)
-    with client.stream("GET", url, follow_redirects=True, timeout=timeout, headers=github_headers()) as response:
-        if response.status_code != 200:
-            body = response.read().decode("utf-8", "replace")
-            if _rate_limited(response.status_code, body):
-                raise UpdateError("GitHub rate limit reached. Try again in a little while.")
-            raise UpdateError(f"GitHub returned HTTP {response.status_code} while downloading the installer.")
-        total_header = response.headers.get("content-length")
-        try:
-            total = int(total_header) if total_header else 0
-        except ValueError:
-            total = 0
-        done = 0
-        with dest.open("wb") as handle:
-            for chunk in response.iter_bytes(64 * 1024):
-                handle.write(chunk)
-                done += len(chunk)
-                if on_progress is not None:
-                    on_progress(done, total)
+    current = url
+    for _hop in range(5):
+        if not is_github_download_url(current):
+            raise _blocked("The download URL is not a GitHub release URL.")
+        with client.stream("GET", current, follow_redirects=False, timeout=timeout, headers=github_headers()) as response:
+            if response.status_code in _REDIRECT_STATUSES:
+                location = response.headers.get("location")
+                response.read()
+                current = _redirect_target(response, location)
+                continue
+            if response.status_code != 200:
+                body = response.read().decode("utf-8", "replace")
+                if _rate_limited(response.status_code, body):
+                    raise UpdateError("GitHub rate limit reached. Try again in a little while.")
+                raise UpdateError(f"GitHub returned HTTP {response.status_code} while downloading the installer.")
+            total_header = response.headers.get("content-length")
+            try:
+                total = int(total_header) if total_header else 0
+            except ValueError:
+                total = 0
+            done = 0
+            with dest.open("wb") as handle:
+                for chunk in response.iter_bytes(64 * 1024):
+                    handle.write(chunk)
+                    done += len(chunk)
+                    if on_progress is not None:
+                        on_progress(done, total)
+            return
+    raise UpdateError("Too many redirects while downloading the installer.")
 
 
 def _download_text(client: httpx.Client, url: str) -> str:
-    response = client.get(url, follow_redirects=True, timeout=30.0, headers=github_headers())
-    if response.status_code != 200:
-        raise UpdateError("Could not download the release checksum. The update was not installed.")
-    return response.text
+    current = url
+    for _hop in range(5):
+        if not is_github_download_url(current):
+            raise _blocked("The download URL is not a GitHub release URL.")
+        try:
+            response = client.get(current, follow_redirects=False, timeout=30.0, headers=github_headers())
+        except httpx.HTTPError as exc:
+            raise UpdateError("Could not fetch the release checksum.") from exc
+        if response.status_code in _REDIRECT_STATUSES:
+            current = _redirect_target(response, response.headers.get("location"))
+            continue
+        if response.status_code != 200:
+            raise UpdateError(f"Could not fetch the release checksum (HTTP {response.status_code}).")
+        return response.text
+    raise UpdateError("Too many redirects while downloading the release checksum.")
+
+
+def _published_checksum(client: httpx.Client, status: UpdateStatus) -> str:
+    if not status.checksum_url:
+        raise _blocked("The release has no checksum for the installer.")
+    try:
+        text = _download_text(client, status.checksum_url)
+    except UpdateError as exc:
+        if exc.blocked:
+            raise
+        raise _blocked(str(exc)) from exc
+    try:
+        return parse_sha256_text(text)
+    except UpdateError as exc:
+        if exc.blocked:
+            raise
+        raise _blocked(str(exc)) from exc
 
 
 def installer_launch_args(path: Path) -> list[str]:
@@ -463,6 +642,22 @@ def installer_launch_args(path: Path) -> list[str]:
         "/SP-",
         "/CLOSEAPPLICATIONS",
     ]
+
+
+def recheck_installer(path: Path, expected_sha256: str) -> None:
+    """Hash ``path`` again immediately before it is started.
+
+    The worker-stop wait sits between the download check and the launch. A file
+    that no longer matches is deleted and the launch does not happen.
+    """
+    digest = (expected_sha256 or "").strip().lower()
+    try:
+        actual = sha256_file(path) if path.is_file() else ""
+    except OSError as exc:
+        raise _blocked(f"Could not re-check the installer before starting it: {exc}") from exc
+    if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest) or actual != digest:
+        _remove_unverified(path)
+        raise _blocked("The installer changed after it was checked.")
 
 
 def launch_installer(path: Path) -> None:
