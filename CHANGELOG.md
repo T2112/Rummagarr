@@ -4,6 +4,10 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Maintenance
+
+- Actions artifact storage was over the account quota, so uploads were refused. `.github/workflows/cleanup-artifacts.yml` deletes workflow-run artifacts whose `created_at` is older than 7 days. It runs every Monday at 06:15 UTC. Actions → Cleanup artifacts → Run workflow starts it with a `days` input (default 7). The job pages through every workflow artifact, logs each deleted name, id, size, and `created_at`, and logs a total. Its token is `actions: write`, and it lists and deletes workflow artifacts only. The Windows installer artifact expires after 7 days. The release job copies that file onto the GitHub Release in the same run, and the published installer remains that release asset.
+
 ### Changed
 
 - Source, docs, packaging filenames, the default log, and the logon task use the name Rummagarr. The public GitHub repository is https://github.com/T2112/Rummagarr. GitHub redirects the previous address. Help → Check for updates asks https://api.github.com/repos/T2112/Rummagarr/releases/latest and follows a redirect. It does not call the previous repository name.
