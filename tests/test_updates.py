@@ -17,7 +17,6 @@ from updater import (
     UpdateStatus,
     check_for_update,
     download_verified,
-    installer_after_exit_script,
     installer_launch_args,
     log_update_decision,
     is_github_download_url,
@@ -728,11 +727,6 @@ def test_installer_launch_is_a_silent_upgrade(tmp_path):
     assert "/FORCECLOSEAPPLICATIONS" in args
     assert "/NORESTARTAPPLICATIONS" in args
     assert "/NORESTART" in args
-    script = installer_after_exit_script(4321, args, wait_seconds=60)
-    assert "$id = 4321" in script
-    assert "LidarrSoulseek-Setup-1.5.0.exe" in script
-    assert "/FORCECLOSEAPPLICATIONS" in script
-    assert "Get-Process -Id $id" in script
 
 
 def test_update_check_logs_the_decision(caplog):

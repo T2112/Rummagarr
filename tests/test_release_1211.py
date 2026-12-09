@@ -19,6 +19,7 @@ def test_version_and_changelog_cover_the_silent_upgrade():
     assert (ROOT / "VERSION").read_text(encoding="utf-8").strip() == "1.21.1"
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     section = changelog_section(changelog, "1.21.1")
+    assert "## [1.21.1] — 2026-12-08" in section
     assert "exit code 1" in section
     assert "Could not abort" in section
     assert "CloseApplications=force" in section
@@ -72,6 +73,7 @@ def test_firewall_script_updates_a_rule_without_deleting_it_first():
     assert "delete rule" not in script
     assert "Left firewall rule" in script
     assert "Write-Error" not in script
+    assert "exit $script:updateFailed" in script
     from bridge_net import firewall_powershell
 
     generated = firewall_powershell(8788, r"C:\Program Files\Rummagarr.exe")
@@ -180,3 +182,154 @@ def test_a_file_that_cannot_be_deleted_is_left_to_resume(tmp_path, monkeypatch, 
     assert path.is_file()
     assert "so the download can resume" in caplog.text
     assert "Could not abort" not in caplog.text
+
+
+def test_failed_update_then_a_finished_album_is_imported(tmp_path):
+    from dataclasses import replace
+
+    worker = make_worker(tmp_path)
+    try:
+        worker.stop_downloads_for_update(timeout=0.01)
+        assert worker._update_stop is True
+        worker.clear_update_stop()
+        assert worker._update_stop is False
+        assert worker._update_transfers == []
+        outcome, _detail = asyncio.run(_finish_album(worker, tmp_path / "after-failed-update.mp3", 41))
+        assert outcome == "ok"
+        assert worker.store.get(41)["status"] == "staged"
+        assert any(name.casefold() == "ella" for name in worker._import_artists)
+        assert (worker.cfg.complete_dir / "Ella - Hungover" / "after-failed-update.mp3").is_file()
+    finally:
+        worker.close()
+
+
+def test_a_finished_album_still_imports_after_stop(tmp_path):
+    worker = make_worker(tmp_path)
+    try:
+        outcome, detail = asyncio.run(_finish_album(worker, tmp_path / "stopped-complete.mp3", 42, stop_during_download=True))
+        assert outcome == "ok"
+        assert detail != "stop"
+        assert worker.control.is_stopped()
+        assert worker.store.get(42)["status"] == "staged"
+        assert any(name.casefold() == "ella" for name in worker._import_artists)
+    finally:
+        worker.close()
+
+
+def test_an_incomplete_album_still_halts_on_stop(tmp_path):
+    worker = make_worker(tmp_path)
+    try:
+        outcome, detail = asyncio.run(
+            _finish_album(worker, tmp_path / "stopped-partial.mp3", 43, stop_during_download=True, state="FAILED")
+        )
+        assert outcome == "halt"
+        assert detail == "stop"
+        assert worker.store.get(43)["status"] == "stopped"
+        assert worker._import_artists == []
+    finally:
+        worker.close()
+
+
+def _finish_album(worker, source: Path, album_id: int, *, stop_during_download: bool = False, state: str = "COMPLETE"):
+    from dataclasses import replace
+
+    source.write_bytes(b"audio-bytes")
+    transfer = SimpleNamespace(state=state, filename=source.name, local_path=str(source), username="peer")
+
+    class Client:
+        def __init__(self) -> None:
+            self.transfers = self
+
+        async def download(self, username: str, filename: str):
+            if stop_during_download:
+                worker.control.stop()
+            return transfer
+
+    worker.client = Client()
+    worker.cfg = replace(worker.cfg, smarter_queue=False, download_timeout_minutes=5, convert_to_mp3=False)
+    worker.maybe_auto_import = lambda **_kwargs: None
+    worker.control.start()
+
+    class Best:
+        username = "peer"
+        remote_dir = "music"
+        score = 10
+        files = [SimpleNamespace(filename=source.name)]
+
+    return worker._download_one(Best(), {"title": "Hungover"}, "k", album_id, "Ella", "Hungover", None, [])
+
+
+def test_helper_script_takes_parameters_and_uses_a_bom(tmp_path, monkeypatch):
+    import subprocess
+
+    from updater import (
+        append_helper_log,
+        cleanup_update_files,
+        ensure_helper_stays_up,
+        update_helper_command,
+        update_helper_script,
+        write_update_helper,
+    )
+
+    script = update_helper_script()
+    curly = "C:\\Users\\Zo\u00eb\\Rummagarr\u2019s Setup.exe"
+    assert "param(" in script
+    assert "$ProcessId" in script
+    assert "$InstallerPath" in script
+    assert "$ExpectedSha256" in script
+    assert "Get-FileHash" in script
+    assert "-Wait" in script
+    assert "-PassThru" in script
+    assert "update-helper.log" in script
+    assert "Start-Process -FilePath $AppPath" in script
+    assert curly not in script
+    assert "4321" not in script
+    path = write_update_helper(tmp_path / "rummagarr-update-launch.ps1")
+    raw = path.read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf")
+    text = raw.decode("utf-8-sig")
+    assert "Zo\u00eb" not in text
+    digest = "ab" * 32
+    command = update_helper_command(
+        path,
+        pid=99,
+        installer=Path(curly),
+        expected_sha256=digest.upper(),
+        app_path=curly,
+    )
+    assert command[command.index("-ProcessId") + 1] == "99"
+    assert command[command.index("-InstallerPath") + 1] == curly
+    assert command[command.index("-ExpectedSha256") + 1] == digest
+    assert command[command.index("-AppPath") + 1] == curly
+    assert curly not in text
+
+    log_path = tmp_path / "Rummagarr" / "update-helper.log"
+    monkeypatch.setattr("updater.helper_log_path", lambda: log_path)
+
+    class Exited:
+        def wait(self, timeout=0):
+            return 3
+
+    try:
+        ensure_helper_stays_up(Exited())
+    except OSError as exc:
+        assert "code 3" in str(exc)
+    else:
+        raise AssertionError("a helper that exits immediately must be reported")
+    assert "code 3" in log_path.read_text(encoding="utf-8")
+    append_helper_log("second line")
+
+    class Alive:
+        def wait(self, timeout=0):
+            raise subprocess.TimeoutExpired(cmd="powershell", timeout=timeout)
+
+    ensure_helper_stays_up(Alive())
+
+    folder = tmp_path / "rummagarr-update-abc"
+    folder.mkdir()
+    (folder / "Rummagarr-Setup-1.21.1.exe").write_bytes(b"setup")
+    (folder / "rummagarr-update-launch.ps1").write_text("helper", encoding="utf-8")
+    (tmp_path / "keep.txt").write_text("keep", encoding="utf-8")
+    assert cleanup_update_files(tmp_path) == 1
+    assert not folder.exists()
+    assert (tmp_path / "keep.txt").is_file()

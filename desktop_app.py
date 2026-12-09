@@ -67,6 +67,7 @@ from updater import (
     UpdateStatus,
     VerifiedDownload,
     check_for_update,
+    cleanup_update_files,
     download_verified,
     log_update_decision,
     launch_installer,
@@ -4000,6 +4001,7 @@ class DesktopApp(tk.Tk):
             return
         if not self._run_lock.acquire(blocking=False):
             return
+        self.worker.clear_update_stop()
         self.worker.control.start()
 
         def run() -> None:
@@ -6727,6 +6729,7 @@ class DesktopApp(tk.Tk):
         thread = self._thread
         if thread is not None and thread.is_alive():
             return " The worker is still stopping. Click Start when it has stopped."
+        self.worker.clear_update_stop()
         self.on_start()
         if self.worker.control.is_running():
             return " The worker was started again."
@@ -6744,7 +6747,7 @@ class DesktopApp(tk.Tk):
             return
         self._shutting_down = True
         try:
-            launch_installer(verified.path)
+            launch_installer(verified.path, verified.sha256)
         except OSError as exc:
             log.exception("Could not start the installer")
             self._shutting_down = False
@@ -6799,6 +6802,7 @@ def main() -> None:
         if cfg is None:
             return
     setup_logging(cfg.log_file)
+    cleanup_update_files()
     worker = Worker(cfg)
     app = DesktopApp(
         worker,

@@ -1905,6 +1905,16 @@ class Worker:
             clean=bool(self.cfg.clean_incomplete_on_fail),
         )
 
+    def clear_update_stop(self) -> None:
+        """Drop the update-stop flag so this same worker can download again.
+
+        A failed recheck or a helper that does not start calls Start on this
+        worker. Leaving the flag set makes later albums halt as a stop and
+        skip Lidarr import.
+        """
+        self._update_stop = False
+        self._update_transfers = []
+
     async def _abandon_transfers(self, transfers) -> None:
         if self.client:
             for transfer in list(transfers):
@@ -4045,8 +4055,9 @@ class Worker:
 
         await stage_finished()
         self.remember_completed(transfers, artist, title, "album")
-        if self._update_stop or self.control.is_stopped():
-            await self._abandon_transfers([item for item in transfers if state_name(item) != "COMPLETE"])
+        incomplete = [item for item in transfers if state_name(item) != "COMPLETE"]
+        if incomplete and (self._update_stop or self.control.is_stopped()):
+            await self._abandon_transfers(incomplete)
             self._mark_album(album_id, artist, title, "stop")
             return "halt", "stop"
         self.active_transfers = []

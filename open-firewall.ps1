@@ -35,18 +35,29 @@ if (Test-Path $configPath) {
     $BridgePort = Get-BridgePort $toml $BridgePort
 }
 
+$script:updateFailed = 0
+
+function Save-RuleResult([string]$Name, [int]$Code, [string]$OkText) {
+    if ($Code -eq 0) {
+        Write-Host $OkText
+        return
+    }
+    Write-Host "Left firewall rule $Name unchanged"
+    if ($script:updateFailed -eq 0) {
+        $script:updateFailed = $Code
+    }
+}
+
 function Update-PortRule([string]$Name, [int]$Port, [string]$OkText) {
     # set updates a rule that already exists and does not remove it.
     # add creates it when set finds nothing. If neither is allowed, the rule stays.
     netsh advfirewall firewall set rule name="$Name" new dir=in action=allow protocol=TCP localport=$Port > $null
-    if ($LASTEXITCODE -ne 0) {
+    $code = $LASTEXITCODE
+    if ($code -ne 0) {
         netsh advfirewall firewall add rule name="$Name" dir=in action=allow protocol=TCP localport=$Port > $null
+        $code = $LASTEXITCODE
     }
-    if ($LASTEXITCODE -eq 0) {
-        Write-Host $OkText
-    } else {
-        Write-Host "Left firewall rule $Name unchanged"
-    }
+    Save-RuleResult $Name $code $OkText
 }
 
 foreach ($port in @($listen, $obfs)) {
@@ -59,15 +70,17 @@ Update-PortRule $bridgeName $BridgePort "Allowed inbound TCP $BridgePort for the
 $exe = Join-Path $Root "Rummagarr.exe"
 if (Test-Path $exe) {
     netsh advfirewall firewall set rule name="Rummagarr" new dir=in action=allow program="$exe" enable=yes > $null
-    if ($LASTEXITCODE -ne 0) {
+    $code = $LASTEXITCODE
+    if ($code -ne 0) {
         netsh advfirewall firewall add rule name="Rummagarr" dir=in action=allow program="$exe" enable=yes > $null
+        $code = $LASTEXITCODE
     }
-    if ($LASTEXITCODE -eq 0) {
-        Write-Host "Allowed $exe"
-    } else {
-        Write-Host "Left firewall rule Rummagarr unchanged"
-    }
+    Save-RuleResult "Rummagarr" $code "Allowed $exe"
 }
 
 Write-Host "If this PC is behind a router, also forward TCP $listen and $obfs to this machine."
 Write-Host "Lidarr on another PC uses this PC's Tailscale address and bridge port $BridgePort."
+if ($script:updateFailed -ne 0) {
+    exit $script:updateFailed
+}
+exit 0

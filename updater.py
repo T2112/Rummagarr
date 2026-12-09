@@ -9,8 +9,10 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
@@ -666,33 +668,197 @@ def installer_launch_args(path: Path) -> list[str]:
     ]
 
 
-def _powershell_quote(value: str) -> str:
-    return "'" + str(value).replace("'", "''") + "'"
+def update_helper_script() -> str:
+    """PowerShell 5.1 helper. Paths and the hash are parameters, not embedded text.
 
-
-def installer_after_exit_script(pid: int, args: list[str], *, wait_seconds: int = 60) -> str:
-    """PowerShell that waits until ``pid`` exits, then starts the installer.
-
-    This process holds LidarrSoulseekMutex until it exits. A silent Inno Setup
-    answers "Rummagarr is currently running" with Cancel, so the installer is
-    started after the process is gone. If that wait runs out, the script starts
-    the installer anyway and CloseApplications=force closes whatever is left.
+    The file is written as UTF-8 with a BOM. PowerShell 5.1 otherwise reads a
+    UTF-8 file as the ANSI code page and mangles a non-ASCII path. Parameters
+    arrive already parsed, so a curly quote in a path is not a quoting bug.
     """
-    if not args:
-        raise ValueError("Installer command is empty.")
-    exe, *rest = args
-    quoted = ", ".join(_powershell_quote(part) for part in rest)
-    return (
-        f"$id = {int(pid)}\n"
-        f"$deadline = (Get-Date).AddSeconds({int(wait_seconds)})\n"
-        "while ((Get-Process -Id $id -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) {\n"
-        "    Start-Sleep -Milliseconds 200\n"
-        "}\n"
-        f"Start-Process -FilePath {_powershell_quote(exe)} -ArgumentList @({quoted})\n"
+    return """param(
+    [Parameter(Mandatory = $true)][int]$ProcessId,
+    [Parameter(Mandatory = $true)][string]$InstallerPath,
+    [Parameter(Mandatory = $true)][string]$ExpectedSha256,
+    [string]$AppPath = ""
+)
+$ErrorActionPreference = "Stop"
+$logDir = Join-Path $env:LOCALAPPDATA "Rummagarr"
+$logFile = Join-Path $logDir "update-helper.log"
+
+function Write-UpdateLog([string]$Message) {
+    try {
+        if (-not (Test-Path -LiteralPath $logDir)) {
+            New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+        }
+        $line = "{0} {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $Message
+        Add-Content -LiteralPath $logFile -Value $line -Encoding utf8
+    } catch {
+    }
+}
+
+function Start-PreviousApp([string]$Reason) {
+    Write-UpdateLog $Reason
+    if (-not $AppPath) {
+        Write-UpdateLog "The previous app was not started again because its path was empty."
+        return
+    }
+    if (-not (Test-Path -LiteralPath $AppPath)) {
+        Write-UpdateLog "The previous app was not started again because it was not found: $AppPath"
+        return
+    }
+    try {
+        Start-Process -FilePath $AppPath | Out-Null
+        Write-UpdateLog "Started the previous app again: $AppPath"
+    } catch {
+        Write-UpdateLog "Could not start the previous app again: $($_.Exception.Message)"
+    }
+}
+
+try {
+    $deadline = (Get-Date).AddSeconds(60)
+    while ((Get-Process -Id $ProcessId -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) {
+        Start-Sleep -Milliseconds 200
+    }
+    if (-not (Test-Path -LiteralPath $InstallerPath)) {
+        Start-PreviousApp "The installer is missing, so it was not started: $InstallerPath"
+        exit 1
+    }
+    $actual = (Get-FileHash -LiteralPath $InstallerPath -Algorithm SHA256).Hash
+    if ($actual.ToLowerInvariant() -ne $ExpectedSha256.Trim().ToLowerInvariant()) {
+        Start-PreviousApp "The installer hash does not match. Expected $ExpectedSha256, got $actual. The installer was not started."
+        exit 1
+    }
+    $arguments = @(
+        "/VERYSILENT",
+        "/SUPPRESSMSGBOXES",
+        "/NORESTART",
+        "/SP-",
+        "/CLOSEAPPLICATIONS",
+        "/FORCECLOSEAPPLICATIONS",
+        "/NORESTARTAPPLICATIONS"
     )
+    $proc = Start-Process -FilePath $InstallerPath -ArgumentList $arguments -Wait -PassThru
+    if ($null -eq $proc) {
+        Start-PreviousApp "The installer did not start."
+        exit 1
+    }
+    $code = $proc.ExitCode
+    if ($null -eq $code) { $code = 1 }
+    if ($code -ne 0) {
+        Start-PreviousApp "The installer exited with code $code."
+        exit $code
+    }
+    Write-UpdateLog "The installer finished with code 0."
+    exit 0
+} catch {
+    Start-PreviousApp "The update helper failed: $($_.Exception.Message)"
+    exit 1
+}
+"""
 
 
-def _spawn_detached(args: list[str]) -> None:
+def write_update_helper(path: Path) -> Path:
+    """Write the helper as UTF-8 with a BOM so PowerShell 5.1 reads it as Unicode."""
+    path.write_text(update_helper_script(), encoding="utf-8-sig", newline="\r\n")
+    return path
+
+
+def update_helper_command(
+    script: Path,
+    *,
+    pid: int,
+    installer: Path,
+    expected_sha256: str,
+    app_path: str,
+) -> list[str]:
+    """Arguments for ``powershell -File``. Values are parameters, not script text."""
+    return [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        str(script),
+        "-ProcessId",
+        str(int(pid)),
+        "-InstallerPath",
+        str(installer),
+        "-ExpectedSha256",
+        (expected_sha256 or "").strip().lower(),
+        "-AppPath",
+        app_path or "",
+    ]
+
+
+def helper_log_path() -> Path:
+    local = (os.environ.get("LOCALAPPDATA") or "").strip()
+    root = Path(local) if local else Path.home()
+    return root / "Rummagarr" / "update-helper.log"
+
+
+def append_helper_log(message: str) -> None:
+    """Record a helper failure the PowerShell script itself did not get to write."""
+    path = helper_log_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(message.rstrip() + "\n")
+    except OSError:
+        log.exception("Could not write %s", path)
+
+
+def ensure_helper_stays_up(proc, timeout: float = 1.0) -> None:
+    """Raise when PowerShell exits immediately, before this app closes.
+
+    A script that is blocked or cannot be parsed ends at once. A helper that
+    is waiting for this process stays running, and ``wait`` times out.
+    """
+    try:
+        code = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return
+    message = (
+        f"Update helper exited immediately with code {code}. "
+        "The installer was not started."
+    )
+    log.error(message)
+    append_helper_log(message)
+    raise OSError(message)
+
+
+def running_app_path() -> str:
+    """The installed executable. A source run has nothing to start again."""
+    if getattr(sys, "frozen", False):
+        return sys.executable
+    return ""
+
+
+def cleanup_update_files(temp_root: Path | None = None) -> int:
+    """Remove update helpers and installers left in the temp folder.
+
+    The next launch of the app does this. A file that is still open is left.
+    """
+    root = Path(temp_root) if temp_root is not None else Path(tempfile.gettempdir())
+    if not root.is_dir():
+        return 0
+    removed = 0
+    for folder in root.glob("rummagarr-update-*"):
+        if not folder.is_dir():
+            continue
+        try:
+            shutil.rmtree(folder)
+        except OSError:
+            log.info("Left leftover update files %s", folder)
+            continue
+        removed += 1
+        log.info("Removed leftover update files %s", folder)
+    return removed
+
+
+def _spawn_detached(args: list[str]):
     kwargs: dict = {
         "close_fds": True,
         "stdin": subprocess.DEVNULL,
@@ -705,7 +871,7 @@ def _spawn_detached(args: list[str]) -> None:
         flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
         breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0)
         kwargs["creationflags"] = flags | breakaway
-    popen_hidden(args, **kwargs)
+    return popen_hidden(args, **kwargs)
 
 
 def recheck_installer(path: Path, expected_sha256: str) -> None:
@@ -724,33 +890,35 @@ def recheck_installer(path: Path, expected_sha256: str) -> None:
         raise _blocked("The installer changed after it was checked.")
 
 
-def launch_installer(path: Path) -> None:
+def launch_installer(path: Path, expected_sha256: str = "") -> None:
     """Start the verified installer. On Windows, start it after this process exits.
 
-    The SHA-256 check has already passed. This function does not hash the file
-    again and does not skip that check. The caller re-checks immediately before
-    this runs.
+    The caller has already hashed the file. On Windows the helper hashes it
+    again and does not start it when the digest differs. This function does
+    not skip either check.
     """
-    args = installer_launch_args(path)
-    if os.name == "nt":
-        script_path = path.with_name("rummagarr-update-launch.ps1")
-        script_path.write_text(installer_after_exit_script(os.getpid(), args), encoding="utf-8")
-        log.info("Installer will start after this process exits: %s", path)
-        command = [
-            "powershell.exe",
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(script_path),
-        ]
-    else:
+    if os.name != "nt":
         log.info("Starting installer: %s", path)
-        command = args
-    _spawn_detached(command)
+        _spawn_detached(installer_launch_args(path))
+        return
+    script_path = path.with_name("rummagarr-update-launch.ps1")
+    write_update_helper(script_path)
+    command = update_helper_command(
+        script_path,
+        pid=os.getpid(),
+        installer=path,
+        expected_sha256=expected_sha256,
+        app_path=running_app_path(),
+    )
+    log.info("Installer will start after this process exits: %s", path)
+    try:
+        proc = _spawn_detached(command)
+    except OSError as exc:
+        message = f"The update helper did not start: {exc}"
+        log.error(message)
+        append_helper_log(message)
+        raise
+    ensure_helper_stays_up(proc)
 
 
 def remember_skipped_update(store, version: str) -> None:

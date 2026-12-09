@@ -114,12 +114,13 @@ begin
   Params := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + Script + '" -BridgePort 8788';
   if SilentInstall then
   begin
-    { silent-firewall: no message box. Update the rule when this process may
-      change the firewall. Otherwise the existing rule is left as it is. }
+    { silent-firewall: no message box. A non-zero exit is a failure and is
+      not logged as finished. The script exits with the netsh code when a
+      rule cannot be updated. An existing rule is left as it is. }
     if not ShellExec('', 'powershell.exe', Params, '', SW_HIDE, ewWaitUntilTerminated, ErrorCode) then
       Log('Firewall task: PowerShell did not start. Existing rules were left unchanged.')
     else if ErrorCode <> 0 then
-      Log('Firewall task: PowerShell exited ' + IntToStr(ErrorCode) + '. Existing rules were left unchanged.')
+      Log('Firewall task: failed with exit code ' + IntToStr(ErrorCode) + '. Existing rules were left unchanged.')
     else
       Log('Firewall task: finished without a message box.');
     Exit;
