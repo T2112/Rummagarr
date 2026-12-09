@@ -1,12 +1,14 @@
 # Run PowerShell as Administrator.
 # Opens the Soulseek listen ports and the Lidarr bridge port.
+# An existing rule is updated in place. If this process cannot change the
+# firewall, the rule is left as it is. Nothing is deleted first.
 # The installed app keeps config.toml in %LOCALAPPDATA%\Rummagarr.
 # A script install keeps it beside this file. Missing config uses
 # 2234, 2235, and -BridgePort (default 8788).
 param(
     [int]$BridgePort = 8788
 )
-$ErrorActionPreference = "Stop"
+$ErrorActionPreference = "Continue"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 function Get-TomlInt([string]$text, [string]$key, [int]$default) {
@@ -33,24 +35,52 @@ if (Test-Path $configPath) {
     $BridgePort = Get-BridgePort $toml $BridgePort
 }
 
+$script:updateFailed = 0
+
+function Save-RuleResult([string]$Name, [int]$Code, [string]$OkText) {
+    if ($Code -eq 0) {
+        Write-Host $OkText
+        return
+    }
+    Write-Host "Left firewall rule $Name unchanged"
+    if ($script:updateFailed -eq 0) {
+        $script:updateFailed = $Code
+    }
+}
+
+function Update-PortRule([string]$Name, [int]$Port, [string]$OkText) {
+    # set updates a rule that already exists and does not remove it.
+    # add creates it when set finds nothing. If neither is allowed, the rule stays.
+    netsh advfirewall firewall set rule name="$Name" new dir=in action=allow protocol=TCP localport=$Port > $null
+    $code = $LASTEXITCODE
+    if ($code -ne 0) {
+        netsh advfirewall firewall add rule name="$Name" dir=in action=allow protocol=TCP localport=$Port > $null
+        $code = $LASTEXITCODE
+    }
+    Save-RuleResult $Name $code $OkText
+}
+
 foreach ($port in @($listen, $obfs)) {
-    $name = "Rummagarr TCP $port"
-    netsh advfirewall firewall delete rule name=$name | Out-Null
-    netsh advfirewall firewall add rule name=$name dir=in action=allow protocol=TCP localport=$port
-    Write-Host "Allowed inbound TCP $port"
+    Update-PortRule "Rummagarr TCP $port" $port "Allowed inbound TCP $port"
 }
 
 $bridgeName = "Rummagarr Bridge $BridgePort"
-netsh advfirewall firewall delete rule name="$bridgeName" | Out-Null
-netsh advfirewall firewall add rule name="$bridgeName" dir=in action=allow protocol=TCP localport=$BridgePort
-Write-Host "Allowed inbound TCP $BridgePort for the Lidarr bridge"
+Update-PortRule $bridgeName $BridgePort "Allowed inbound TCP $BridgePort for the Lidarr bridge"
 
 $exe = Join-Path $Root "Rummagarr.exe"
 if (Test-Path $exe) {
-    netsh advfirewall firewall delete rule name="Rummagarr" | Out-Null
-    netsh advfirewall firewall add rule name="Rummagarr" dir=in action=allow program="$exe" enable=yes
-    Write-Host "Allowed $exe"
+    netsh advfirewall firewall set rule name="Rummagarr" new dir=in action=allow program="$exe" enable=yes > $null
+    $code = $LASTEXITCODE
+    if ($code -ne 0) {
+        netsh advfirewall firewall add rule name="Rummagarr" dir=in action=allow program="$exe" enable=yes > $null
+        $code = $LASTEXITCODE
+    }
+    Save-RuleResult "Rummagarr" $code "Allowed $exe"
 }
 
 Write-Host "If this PC is behind a router, also forward TCP $listen and $obfs to this machine."
 Write-Host "Lidarr on another PC uses this PC's Tailscale address and bridge port $BridgePort."
+if ($script:updateFailed -ne 0) {
+    exit $script:updateFailed
+}
+exit 0

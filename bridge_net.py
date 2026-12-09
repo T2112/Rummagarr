@@ -149,23 +149,37 @@ def mapped_folder(local_dir: Path, complete_dir: Path, remote: str) -> str:
 
 
 def firewall_powershell(port: int, program: str = "") -> str:
-    """Commands that allow the bridge port. The program rule is only for the installed exe."""
+    """Commands that allow the bridge port. An existing rule is updated, or left in place.
+
+    ``set rule`` changes a rule that is already there and does not delete it.
+    ``add rule`` creates it when set finds nothing. If this process cannot
+    change the firewall, both fail and the existing rule stays. The program
+    rule is only for the installed exe.
+    """
     number = int(port)
     if number < 1 or number > 65535:
         raise ValueError("Bridge port must be a whole number from 1 to 65535.")
     name = f"Rummagarr Bridge {number}"
     lines = [
-        "$ErrorActionPreference = 'Stop'",
-        f'netsh advfirewall firewall delete rule name="{name}" | Out-Null',
-        f'netsh advfirewall firewall add rule name="{name}" dir=in action=allow protocol=TCP localport={number}',
-        f'Write-Host "Allowed inbound TCP {number}"',
+        "$ErrorActionPreference = 'Continue'",
+        f'$name = "{name}"',
+        f'netsh advfirewall firewall set rule name="$name" new dir=in action=allow protocol=TCP localport={number} > $null',
+        "if ($LASTEXITCODE -ne 0) {",
+        f'    netsh advfirewall firewall add rule name="$name" dir=in action=allow protocol=TCP localport={number} > $null',
+        "}",
+        'if ($LASTEXITCODE -ne 0) { Write-Host "Left firewall rule $name unchanged" }',
     ]
     exe = (program or "").strip()
     if exe:
         lines.extend(
             [
-                'netsh advfirewall firewall delete rule name="Rummagarr" | Out-Null',
-                f'netsh advfirewall firewall add rule name="Rummagarr" dir=in action=allow program="{exe}" enable=yes',
+                '$programName = "Rummagarr"',
+                f'$exe = "{exe}"',
+                'netsh advfirewall firewall set rule name="$programName" new dir=in action=allow program="$exe" enable=yes > $null',
+                "if ($LASTEXITCODE -ne 0) {",
+                '    netsh advfirewall firewall add rule name="$programName" dir=in action=allow program="$exe" enable=yes > $null',
+                "}",
+                'if ($LASTEXITCODE -ne 0) { Write-Host "Left firewall rule $programName unchanged" }',
             ]
         )
     return "\n".join(lines) + "\n"

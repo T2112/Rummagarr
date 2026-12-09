@@ -12,6 +12,41 @@ All notable changes to this project are documented here.
 - The installer id and the program mutex are unchanged, so this setup replaces the existing install instead of sitting beside it, and a running copy still closes for the upgrade.
 - Releases keep publishing `Rummagarr-Setup-<version>.exe` only. An installed 1.10.0 through 1.12.x looks for that file first, so it can update. A 1.9.4 or earlier install looks only for `LidarrSoulseek-Setup-<version>.exe`, which 1.19.0 stopped publishing. That install needs one manual download of the current setup.
 
+## [1.21.3] — 2026-12-09
+
+### Fixed
+
+- A share scan submitted at the same moment the pool is stopping no longer sits unfinished. The job is placed on the queue under the same lock that records the stop, so a reconnect cannot wait on that scan until the next one is scheduled. `SystemExit` and `KeyboardInterrupt` in a scan thread are not stored on the job. They end that thread.
+- Closing the window during a share scan no longer holds the process until the scan finishes. 1.21.2 marked the scan threads as daemons, but it still registered them with CPython's thread-pool exit hook. That hook joins the threads when the interpreter exits, daemon or not, so a directory walk already in progress could still run past the update helper's 60 second wait. The scan now uses its own queue and plain daemon threads that the interpreter does not join. `shutdown` returns immediately, including the `shutdown()` call aioslsk makes. An in-progress scan cannot hold exit.
+- If Rummagarr is still running when the helper has waited 60 seconds, the helper logs `app still running after 60s, continuing` and goes on. A missing or empty installer checksum is checked inside that same path, so the reason is written to `%LOCALAPPDATA%\Rummagarr\update-helper.log` and the previous app is started again. The installer is not started. The SHA-256 check still fails closed.
+
+### Changed
+
+- aioslsk is pinned to `>=1.6.3,<1.8`. The scan pool is passed through aioslsk's `executor_factory` argument.
+
+## [1.21.2] — 2026-12-09
+
+### Fixed
+
+- Closing the window no longer leaves the Rummagarr process running for about two minutes. aioslsk cancels its tasks, then `SharesManager.stop` calls `executor.shutdown()` and waits for the share-scan pool. Those threads are not daemons, so the process stays up after the window is gone. A large scan takes longer than the update helper's 60 second wait, and the installer then force-closes the app. The share scan now runs on daemon threads. Shutdown drops that pool without waiting, gives a cancelled scan two seconds to notice, and gives the Soulseek client ten seconds to disconnect. An in-progress scan cannot hold the process open. Exit stays well under 60 seconds, so the helper can see the process end before it starts the installer.
+- A helper failure that points at a folder, a missing file, or an empty path now says so in `%LOCALAPPDATA%\Rummagarr\update-helper.log`. `Get-FileHash` is only called on a file. A folder used to make PowerShell log `You cannot call a method on a null-valued expression`. The installer is still not started, and the previous app is started again. A hash that cannot be read is the same failure. The SHA-256 check is otherwise unchanged.
+
+## [1.21.1] — 2026-12-08
+
+### Fixed
+
+- A silent upgrade while Rummagarr is open no longer stops with exit code 1. Inno Setup's "Setup has detected that Rummagarr is currently running" box is answered with Cancel when `/SUPPRESSMSGBOXES` is set, and that cancel was the exit. Update now stops active downloads first. A transfer aioslsk will not abort is treated as stopped, so the log does not say `Could not abort <file>`. Partial files follow Clean up failed downloads: they are deleted on purpose when that option is on, and left in Incomplete so the next run can resume them when it is off. A file that is still open is left to resume. The app then exits. On Windows a helper starts the installer only after this process is gone, so the single-instance mutex is released first. The helper is saved as UTF-8 with a BOM and receives the process id, the installer path, and the expected SHA-256 as parameters. It hashes the installer again and does not start it when the hash differs. It writes `%LOCALAPPDATA%\Rummagarr\update-helper.log`. The helper reads the process handle before it waits, so a finished install is not treated as a missing exit code and the previous app is not started again. If the installer does not start or exits with a code other than 0, the helper starts the previous app again. A helper that exits immediately is logged from the app, and the worker is started again. A failed check clears the update-stop flag before that restart, so the next album can still be imported. A finished album is still imported when Stop is clicked after every file has completed. The next launch removes update files in the temp folder that are more than an hour old and are not still in use. The installer also sets `CloseApplications=force` and the updater passes `/CLOSEAPPLICATIONS` and `/FORCECLOSEAPPLICATIONS`. A silent install skips the mutex check that defaults to Cancel and closes the open program instead. The silent [Run] entry starts the new version once. `RestartApplications` stays off so that start is not done twice.
+- The firewall task no longer shows a message box during `/SILENT` or `/VERYSILENT`. That box is drawn by the installer's own script, so `/SUPPRESSMSGBOXES` does not hide it. When the task is selected, a silent install updates an existing Windows Firewall rule in place if it is allowed to, and leaves the rule unchanged if it is not. The install continues either way. When a rule cannot be updated, the firewall script exits with that netsh code, and the installer does not log the task as finished. The script updates with `set rule` and adds the rule only when it is missing. It does not delete a rule first. An interactive install still asks, then shows the Windows approval prompt. `/MERGETASKS=firewall` selects the task. `/MERGETASKS=!firewall` skips it. The task is still off until someone chooses it, and a previous choice is remembered.
+- Help → Check for updates logs the current version, the latest version it found, and the decision. The decision is `up to date`, `update available`, or `check failed` with the reason. A check that cannot reach GitHub logs `latest none` and the reason.
+
+### Security
+
+- The SHA-256 check is unchanged. The installer still has to match `Rummagarr-Setup-<version>.exe.sha256` from the same GitHub release. A missing, unreadable, or different checksum still deletes the download and does not start the installer. The file is hashed again immediately before the helper is written. Downloads stay on HTTPS from github.com, objects.githubusercontent.com, or release-assets.githubusercontent.com.
+
+### Changed
+
+- The installer id is still `{7C3E9A2B-5F14-4D8E-9A6C-2B1F0E4D8A77}` and `UsePreviousAppDir` is on, so an existing install stays in its folder. Copies that live in `%LOCALAPPDATA%\Programs\Lidarr Soulseek` stay there. The interactive mutex name is still `LidarrSoulseekMutex`.
+
 ## [1.21.0] — 2026-12-09
 
 ### Security

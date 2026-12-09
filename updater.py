@@ -9,8 +9,11 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
@@ -324,6 +327,18 @@ def _error_status(current: str, message: str) -> UpdateStatus:
     return UpdateStatus(current=shown, error=message)
 
 
+def log_update_decision(status: UpdateStatus) -> None:
+    """Log the current version, the latest version found, and the decision."""
+    latest = status.latest or "none"
+    if status.error:
+        decision = f"check failed: {status.error}"
+    elif status.newer:
+        decision = "update available"
+    else:
+        decision = "up to date"
+    log.info("Update check: current %s, latest %s, %s", status.current, latest, decision)
+
+
 def check_for_update(
     current: str,
     skipped: str | None = None,
@@ -360,7 +375,9 @@ def check_for_update(
             missing = bool(status.error) and status.error.startswith("No GitHub release")
             if missing and index < len(urls) - 1:
                 continue
+            log_update_decision(status)
             return status
+        log_update_decision(last)
         return last
     finally:
         if own_client:
@@ -633,7 +650,13 @@ def _published_checksum(client: httpx.Client, status: UpdateStatus) -> str:
 
 
 def installer_launch_args(path: Path) -> list[str]:
-    """Silent per-user upgrade. Inno Setup closes this app and starts the new one."""
+    """Silent per-user upgrade.
+
+    ``/CLOSEAPPLICATIONS`` and ``/FORCECLOSEAPPLICATIONS`` tell Inno Setup to
+    close Rummagarr instead of cancelling when the program is still open.
+    ``/NORESTARTAPPLICATIONS`` keeps Inno from starting a second copy. The
+    installer's silent [Run] entry starts the new version once.
+    """
     return [
         str(path),
         "/VERYSILENT",
@@ -641,7 +664,297 @@ def installer_launch_args(path: Path) -> list[str]:
         "/NORESTART",
         "/SP-",
         "/CLOSEAPPLICATIONS",
+        "/FORCECLOSEAPPLICATIONS",
+        "/NORESTARTAPPLICATIONS",
     ]
+
+
+def update_helper_script() -> str:
+    """PowerShell 5.1 helper. Paths and the hash are parameters, not embedded text.
+
+    The file is written as UTF-8 with a BOM. PowerShell 5.1 otherwise reads a
+    UTF-8 file as the ANSI code page and mangles a non-ASCII path. Parameters
+    arrive already parsed, so a curly quote in a path is not a quoting bug.
+    """
+    return """param(
+    [Parameter(Mandatory = $true)][int]$ProcessId,
+    [Parameter(Mandatory = $true)][string]$InstallerPath,
+    [string]$ExpectedSha256 = "",
+    [string]$AppPath = ""
+)
+$ErrorActionPreference = "Stop"
+$logDir = Join-Path $env:LOCALAPPDATA "Rummagarr"
+$logFile = Join-Path $logDir "update-helper.log"
+
+function Write-UpdateLog([string]$Message) {
+    try {
+        if (-not (Test-Path -LiteralPath $logDir)) {
+            New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+        }
+        $line = "{0} {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $Message
+        Add-Content -LiteralPath $logFile -Value $line -Encoding utf8
+    } catch {
+    }
+}
+
+function Start-PreviousApp([string]$Reason) {
+    Write-UpdateLog $Reason
+    if (-not $AppPath) {
+        Write-UpdateLog "The previous app was not started again because its path was empty."
+        return
+    }
+    if (-not (Test-Path -LiteralPath $AppPath)) {
+        Write-UpdateLog "The previous app was not started again because it was not found: $AppPath"
+        return
+    }
+    try {
+        Start-Process -FilePath $AppPath | Out-Null
+        Write-UpdateLog "Started the previous app again: $AppPath"
+    } catch {
+        Write-UpdateLog "Could not start the previous app again: $($_.Exception.Message)"
+    }
+}
+
+try {
+    $deadline = (Get-Date).AddSeconds(60)
+    while ((Get-Process -Id $ProcessId -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) {
+        Start-Sleep -Milliseconds 200
+    }
+    if (Get-Process -Id $ProcessId -ErrorAction SilentlyContinue) {
+        Write-UpdateLog "app still running after 60s, continuing"
+    }
+    if ([string]::IsNullOrWhiteSpace($ExpectedSha256)) {
+        Start-PreviousApp "The installer checksum is missing, so it was not started."
+        exit 1
+    }
+    if ([string]::IsNullOrWhiteSpace($InstallerPath)) {
+        Start-PreviousApp "The installer path is empty, so it was not started."
+        exit 1
+    }
+    if (Test-Path -LiteralPath $InstallerPath -PathType Container) {
+        Start-PreviousApp "The installer path is a folder, not a file, so it was not started: $InstallerPath"
+        exit 1
+    }
+    if (-not (Test-Path -LiteralPath $InstallerPath -PathType Leaf)) {
+        Start-PreviousApp "The installer file is missing, so it was not started: $InstallerPath"
+        exit 1
+    }
+    $hashResult = Get-FileHash -LiteralPath $InstallerPath -Algorithm SHA256
+    if ($null -eq $hashResult -or [string]::IsNullOrWhiteSpace([string]$hashResult.Hash)) {
+        Start-PreviousApp "The installer could not be hashed, so it was not started: $InstallerPath"
+        exit 1
+    }
+    $actual = $hashResult.Hash
+    if ($actual.ToLowerInvariant() -ne $ExpectedSha256.Trim().ToLowerInvariant()) {
+        Start-PreviousApp "The installer hash does not match. Expected $ExpectedSha256, got $actual. The installer was not started."
+        exit 1
+    }
+    $arguments = @(
+        "/VERYSILENT",
+        "/SUPPRESSMSGBOXES",
+        "/NORESTART",
+        "/SP-",
+        "/CLOSEAPPLICATIONS",
+        "/FORCECLOSEAPPLICATIONS",
+        "/NORESTARTAPPLICATIONS"
+    )
+    $proc = Start-Process -FilePath $InstallerPath -ArgumentList $arguments -PassThru
+    if ($null -eq $proc) {
+        Start-PreviousApp "The installer did not start."
+        exit 1
+    }
+    # PowerShell 5.1 leaves ExitCode empty unless Handle is read before the wait.
+    # An empty code must not be treated as a failure: that starts the previous
+    # app as well as the new one.
+    $null = $proc.Handle
+    $proc.WaitForExit() | Out-Null
+    $code = $proc.ExitCode
+    if ($null -eq $code) {
+        Write-UpdateLog "The installer finished without an exit code. The previous app was not started again."
+        exit 0
+    }
+    if ($code -ne 0) {
+        Start-PreviousApp "The installer exited with code $code."
+        exit $code
+    }
+    Write-UpdateLog "The installer finished with code 0."
+    exit 0
+} catch {
+    Start-PreviousApp "The update helper failed: $($_.Exception.Message)"
+    exit 1
+}
+"""
+
+
+def write_update_helper(path: Path) -> Path:
+    """Write the helper as UTF-8 with a BOM so PowerShell 5.1 reads it as Unicode."""
+    path.write_text(update_helper_script(), encoding="utf-8-sig", newline="\r\n")
+    return path
+
+
+def update_helper_command(
+    script: Path,
+    *,
+    pid: int,
+    installer: Path,
+    expected_sha256: str,
+    app_path: str,
+) -> list[str]:
+    """Arguments for ``powershell -File``. Values are parameters, not script text."""
+    return [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        str(script),
+        "-ProcessId",
+        str(int(pid)),
+        "-InstallerPath",
+        str(installer),
+        "-ExpectedSha256",
+        (expected_sha256 or "").strip().lower(),
+        "-AppPath",
+        app_path or "",
+    ]
+
+
+def helper_log_path() -> Path:
+    local = (os.environ.get("LOCALAPPDATA") or "").strip()
+    root = Path(local) if local else Path.home()
+    return root / "Rummagarr" / "update-helper.log"
+
+
+def append_helper_log(message: str) -> None:
+    """Record a helper failure the PowerShell script itself did not get to write."""
+    path = helper_log_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(message.rstrip() + "\n")
+    except OSError:
+        log.exception("Could not write %s", path)
+
+
+def ensure_helper_stays_up(proc, timeout: float = 1.0) -> None:
+    """Raise when PowerShell exits immediately, before this app closes.
+
+    A script that is blocked or cannot be parsed ends at once. A helper that
+    is waiting for this process stays running, and ``wait`` times out.
+    """
+    try:
+        code = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return
+    message = (
+        f"Update helper exited immediately with code {code}. "
+        "The installer was not started."
+    )
+    log.error(message)
+    append_helper_log(message)
+    raise OSError(message)
+
+
+def running_app_path() -> str:
+    """The installed executable. A source run has nothing to start again."""
+    if getattr(sys, "frozen", False):
+        return sys.executable
+    return ""
+
+
+# A second copy can open while the helper is still using the update folder.
+_UPDATE_FILE_MIN_AGE_SECONDS = 60 * 60
+
+
+def _folder_in_use(folder: Path) -> bool:
+    """True when a file in the folder cannot be moved aside.
+
+    Windows refuses that rename while the helper or the installer has the file
+    open. The age check is what protects a folder that is still new.
+    """
+    try:
+        files = [path for path in folder.rglob("*") if path.is_file()]
+    except OSError:
+        return True
+    for path in files:
+        probe = path.with_name(f".{path.name}.inuse")
+        try:
+            os.replace(path, probe)
+        except OSError:
+            return True
+        try:
+            os.replace(probe, path)
+        except OSError:
+            return True
+    return False
+
+
+def _folder_age_seconds(folder: Path, now: float) -> float:
+    newest = folder.stat().st_mtime
+    try:
+        for path in folder.rglob("*"):
+            try:
+                newest = max(newest, path.stat().st_mtime)
+            except OSError:
+                return 0.0
+    except OSError:
+        return 0.0
+    return max(0.0, now - newest)
+
+
+def cleanup_update_files(temp_root: Path | None = None, *, now: float | None = None) -> int:
+    """Remove update helpers and installers left in the temp folder.
+
+    A folder newer than an hour is left, and so is a folder whose files cannot
+    be moved. That keeps a running helper's installer in place when another
+    copy of the app opens.
+    """
+    root = Path(temp_root) if temp_root is not None else Path(tempfile.gettempdir())
+    if not root.is_dir():
+        return 0
+    moment = time.time() if now is None else now
+    removed = 0
+    for folder in root.glob("rummagarr-update-*"):
+        if not folder.is_dir():
+            continue
+        try:
+            age = _folder_age_seconds(folder, moment)
+        except OSError:
+            log.info("Left leftover update files %s", folder)
+            continue
+        if age < _UPDATE_FILE_MIN_AGE_SECONDS:
+            log.info("Left recent update files %s", folder)
+            continue
+        if _folder_in_use(folder):
+            log.info("Left in-use update files %s", folder)
+            continue
+        try:
+            shutil.rmtree(folder)
+        except OSError:
+            log.info("Left leftover update files %s", folder)
+            continue
+        removed += 1
+        log.info("Removed leftover update files %s", folder)
+    return removed
+
+
+def _spawn_detached(args: list[str]):
+    kwargs: dict = {
+        "close_fds": True,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        # DETACHED_PROCESS alone still lets Windows Terminal open a window.
+        # popen_hidden adds CREATE_NO_WINDOW and SW_HIDE on top of these flags.
+        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0)
+        kwargs["creationflags"] = flags | breakaway
+    return popen_hidden(args, **kwargs)
 
 
 def recheck_installer(path: Path, expected_sha256: str) -> None:
@@ -660,20 +973,35 @@ def recheck_installer(path: Path, expected_sha256: str) -> None:
         raise _blocked("The installer changed after it was checked.")
 
 
-def launch_installer(path: Path) -> None:
-    kwargs: dict = {
-        "close_fds": True,
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
-    }
-    if os.name == "nt":
-        # DETACHED_PROCESS alone still lets Windows Terminal open a window.
-        # popen_hidden adds CREATE_NO_WINDOW and SW_HIDE on top of these flags.
-        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-        breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0)
-        kwargs["creationflags"] = flags | breakaway
-    popen_hidden(installer_launch_args(path), **kwargs)
+def launch_installer(path: Path, expected_sha256: str = "") -> None:
+    """Start the verified installer. On Windows, start it after this process exits.
+
+    The caller has already hashed the file. On Windows the helper hashes it
+    again and does not start it when the digest differs. This function does
+    not skip either check.
+    """
+    if os.name != "nt":
+        log.info("Starting installer: %s", path)
+        _spawn_detached(installer_launch_args(path))
+        return
+    script_path = path.with_name("rummagarr-update-launch.ps1")
+    write_update_helper(script_path)
+    command = update_helper_command(
+        script_path,
+        pid=os.getpid(),
+        installer=path,
+        expected_sha256=expected_sha256,
+        app_path=running_app_path(),
+    )
+    log.info("Installer will start after this process exits: %s", path)
+    try:
+        proc = _spawn_detached(command)
+    except OSError as exc:
+        message = f"The update helper did not start: {exc}"
+        log.error(message)
+        append_helper_log(message)
+        raise
+    ensure_helper_stays_up(proc)
 
 
 def remember_skipped_update(store, version: str) -> None:

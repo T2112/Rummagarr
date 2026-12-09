@@ -2,9 +2,16 @@
 ; Build with scripts/build_windows.ps1, which passes /DMyAppVersion from VERSION.
 ;
 ; AppId stays the same as the Lidarr Soulseek installer so this setup upgrades
-; that install in place. AppMutex stays LidarrSoulseekMutex so an open 1.9.4
-; window is closed by the upgrade. UsePreviousAppDir (the default) keeps the
-; existing program folder.
+; that install in place. UsePreviousAppDir keeps the existing program folder.
+; Installs that already live in {localappdata}\Programs\Lidarr Soulseek stay
+; there. A new install uses DefaultDirName.
+;
+; AppMutex is LidarrSoulseekMutex for an interactive install, so an open 1.9.4
+; window still has to be closed. A silent install does not use that mutex:
+; /SUPPRESSMSGBOXES answers "Rummagarr is currently running" with Cancel and
+; Setup exits with code 1. CloseApplications=force closes the open program
+; instead. RestartApplications is off because the silent [Run] entry starts
+; the new version once.
 
 #ifndef MyAppVersion
 #define MyAppVersion "1.11.0"
@@ -31,8 +38,10 @@ SetupIconFile=rummagarr.ico
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64
 ArchitecturesInstallIn64BitMode=x64
-AppMutex=LidarrSoulseekMutex
-CloseApplications=yes
+UsePreviousAppDir=yes
+AppMutex={code:GetAppMutex}
+CloseApplications=force
+RestartApplications=no
 UninstallDisplayIcon={app}\{#MyAppExeName}
 LicenseFile=..\LICENSE.txt
 ; Settings, state.sqlite3, and the log now live in {localappdata}\Rummagarr.
@@ -65,18 +74,68 @@ Filename: "{app}\{#MyAppExeName}"; Description: "Launch Rummagarr"; Flags: nowai
 Filename: "{app}\{#MyAppExeName}"; Flags: nowait skipifnotsilent
 
 [Code]
-procedure CurStepChanged(CurStep: TSetupStep);
+function SilentInstall: Boolean;
+var
+  Index: Integer;
+  Flag: String;
+begin
+  { The running-app check expands AppMutex before the wizard opens, so this
+    reads the command line. /SILENT and /VERYSILENT both count. }
+  Result := False;
+  for Index := 1 to ParamCount do
+  begin
+    Flag := Uppercase(ParamStr(Index));
+    if (Flag = '/SILENT') or (Flag = '/VERYSILENT') then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
+function GetAppMutex(Param: String): String;
+begin
+  { Skip the running-app box during a silent install. That box defaults to
+    Cancel when message boxes are suppressed, and Setup then exits 1.
+    CloseApplications=force closes the program instead. }
+  if SilentInstall then
+    Result := ''
+  else
+    Result := 'LidarrSoulseekMutex';
+end;
+
+procedure InstallFirewallRule;
 var
   ErrorCode: Integer;
   Script: String;
+  Params: String;
+begin
+  Script := ExpandConstant('{app}\open-firewall.ps1');
+  Params := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + Script + '" -BridgePort 8788';
+  if SilentInstall then
+  begin
+    { silent-firewall: no message box. A non-zero exit is a failure and is
+      not logged as finished. The script exits with the netsh code when a
+      rule cannot be updated. An existing rule is left as it is. }
+    if not ShellExec('', 'powershell.exe', Params, '', SW_HIDE, ewWaitUntilTerminated, ErrorCode) then
+      Log('Firewall task: PowerShell did not start. Existing rules were left unchanged.')
+    else if ErrorCode <> 0 then
+      Log('Firewall task: failed with exit code ' + IntToStr(ErrorCode) + '. Existing rules were left unchanged.')
+    else
+      Log('Firewall task: finished without a message box.');
+    Exit;
+  end;
+  if MsgBox('Windows will ask for approval to allow Rummagarr through the firewall so Lidarr on another PC can connect.', mbConfirmation, MB_YESNO) <> IDYES then
+    Exit;
+  if not ShellExec('runas', 'powershell.exe', '-NoProfile -ExecutionPolicy Bypass -File "' + Script + '" -BridgePort 8788', '', SW_SHOWNORMAL, ewWaitUntilTerminated, ErrorCode) then
+    MsgBox('The firewall prompt did not open. Use Settings, Bridge, Allow in Windows Firewall after Rummagarr starts.', mbInformation, MB_OK);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep <> ssPostInstall then
     Exit;
   if not WizardIsTaskSelected('firewall') then
     Exit;
-  if MsgBox('Windows will ask for approval to allow Rummagarr through the firewall so Lidarr on another PC can connect.', mbConfirmation, MB_YESNO) <> IDYES then
-    Exit;
-  Script := ExpandConstant('{app}\open-firewall.ps1');
-  if not ShellExec('runas', 'powershell.exe', '-NoProfile -ExecutionPolicy Bypass -File "' + Script + '" -BridgePort 8788', '', SW_SHOWNORMAL, ewWaitUntilTerminated, ErrorCode) then
-    MsgBox('The firewall prompt did not open. Use Settings, Bridge, Allow in Windows Firewall after Rummagarr starts.', mbInformation, MB_OK);
+  InstallFirewallRule;
 end;

@@ -164,7 +164,7 @@ def test_unverified_update_shows_the_blocked_error_and_does_not_launch(desktop, 
             self._target()
 
     monkeypatch.setattr("desktop_app.download_verified", fail)
-    monkeypatch.setattr("desktop_app.launch_installer", lambda path: launched.append(path))
+    monkeypatch.setattr("desktop_app.launch_installer", lambda path, *_args: launched.append(path))
     monkeypatch.setattr("desktop_app.threading.Thread", _InlineThread)
     monkeypatch.setattr(
         "desktop_app.messagebox.showerror",
@@ -191,6 +191,56 @@ def test_unverified_update_shows_the_blocked_error_and_does_not_launch(desktop, 
     assert not desktop._shutting_down
 
 
+def test_update_stops_downloads_and_exits_before_the_installer(desktop, monkeypatch, tmp_path):
+    import hashlib
+
+    from updater import VerifiedDownload
+
+    order = []
+    monkeypatch.setattr(desktop.worker, "stop_downloads_for_update", lambda timeout=15: order.append("stop"))
+    monkeypatch.setattr(desktop.worker, "settle_update_downloads", lambda: order.append("settle"))
+    monkeypatch.setattr(desktop.worker, "close", lambda: order.append("close"))
+    monkeypatch.setattr(desktop, "destroy", lambda: order.append("exit"))
+    monkeypatch.setattr("desktop_app.launch_installer", lambda path, *_args: order.append(("launch", path)))
+
+    class _InlineThread:
+        def __init__(self, target, name=None, daemon=None):
+            self._target = target
+
+        def start(self):
+            self._target()
+
+    monkeypatch.setattr("desktop_app.threading.Thread", _InlineThread)
+    body = b"checked-installer"
+    path = tmp_path / "Rummagarr-Setup-1.21.1.exe"
+    path.write_bytes(body)
+    desktop._download_ready(VerifiedDownload(path, hashlib.sha256(body).hexdigest()))
+    desktop.update()
+    assert order[:4] == ["stop", "settle", ("launch", path), "close"]
+    assert order[-1] == "exit"
+    assert desktop._shutting_down
+
+
+def test_failed_update_clears_the_stop_flag_before_start(desktop):
+    desktop._worker_was_running = True
+    desktop._thread = None
+    desktop.worker._update_stop = True
+    desktop.worker._update_transfers = [object()]
+    desktop.worker.control.stop()
+    seen = {}
+
+    def fake_start() -> None:
+        seen["flag"] = desktop.worker._update_stop
+        seen["transfers"] = list(desktop.worker._update_transfers)
+        desktop.worker.control.start()
+
+    desktop.on_start = fake_start
+    message = desktop._resume_worker_after_failed_update()
+    assert seen["flag"] is False
+    assert seen["transfers"] == []
+    assert "started again" in message
+
+
 def test_changed_installer_is_not_launched_after_the_wait(desktop, monkeypatch, tmp_path):
     import hashlib
 
@@ -201,7 +251,7 @@ def test_changed_installer_is_not_launched_after_the_wait(desktop, monkeypatch, 
     path.write_bytes(b"tampered-after-the-wait")
     launched = []
     shown = []
-    monkeypatch.setattr("desktop_app.launch_installer", lambda installer: launched.append(installer))
+    monkeypatch.setattr("desktop_app.launch_installer", lambda installer, *_args: launched.append(installer))
     monkeypatch.setattr(
         "desktop_app.messagebox.showerror",
         lambda title, message, **_kwargs: shown.append(message),
@@ -262,7 +312,7 @@ def test_installer_start_error_starts_the_worker_again(desktop, monkeypatch, tmp
 
     desktop.worker.run_forever = fake_run
     shown = []
-    monkeypatch.setattr("desktop_app.launch_installer", lambda _path: (_ for _ in ()).throw(OSError("denied")))
+    monkeypatch.setattr("desktop_app.launch_installer", lambda _path, *_args: (_ for _ in ()).throw(OSError("denied")))
     monkeypatch.setattr(
         "desktop_app.messagebox.showerror",
         lambda title, message, **_kwargs: shown.append(message),

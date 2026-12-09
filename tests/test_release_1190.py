@@ -58,13 +58,17 @@ def test_build_and_workflow_do_not_publish_the_old_installer_name():
     assert "Rummagarr-Setup-$version.exe" in script
     assert "https://github.com/T2112/Rummagarr" in readme
     _assert_former_repo_name_is_plain_text_once(readme)
-    assert "Lidarr Soulseek" not in readme
+    install_folder = "%LOCALAPPDATA%\\Programs\\Lidarr Soulseek"
+    assert install_folder in readme
+    assert readme.count("Lidarr Soulseek") == readme.count(install_folder)
 
 
 def test_installer_id_and_old_data_folder_stay():
     installer = (ROOT / "packaging" / "Rummagarr.iss").read_text(encoding="utf-8")
     assert "AppId={{7C3E9A2B-5F14-4D8E-9A6C-2B1F0E4D8A77}" in installer
-    assert "AppMutex=LidarrSoulseekMutex" in installer
+    assert "LidarrSoulseekMutex" in installer
+    assert "Result := 'LidarrSoulseekMutex'" in installer
+    assert "UsePreviousAppDir=yes" in installer
     assert 'AppName={#MyAppName}' in installer
     assert 'MyAppName "Rummagarr"' in installer
     assert "PrivilegesRequired=lowest" in installer
