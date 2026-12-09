@@ -679,7 +679,7 @@ def update_helper_script() -> str:
     return """param(
     [Parameter(Mandatory = $true)][int]$ProcessId,
     [Parameter(Mandatory = $true)][string]$InstallerPath,
-    [Parameter(Mandatory = $true)][string]$ExpectedSha256,
+    [string]$ExpectedSha256 = "",
     [string]$AppPath = ""
 )
 $ErrorActionPreference = "Stop"
@@ -719,6 +719,13 @@ try {
     $deadline = (Get-Date).AddSeconds(60)
     while ((Get-Process -Id $ProcessId -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) {
         Start-Sleep -Milliseconds 200
+    }
+    if (Get-Process -Id $ProcessId -ErrorAction SilentlyContinue) {
+        Write-UpdateLog "app still running after 60s, continuing"
+    }
+    if ([string]::IsNullOrWhiteSpace($ExpectedSha256)) {
+        Start-PreviousApp "The installer checksum is missing, so it was not started."
+        exit 1
     }
     if ([string]::IsNullOrWhiteSpace($InstallerPath)) {
         Start-PreviousApp "The installer path is empty, so it was not started."

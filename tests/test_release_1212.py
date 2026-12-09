@@ -1,32 +1,43 @@
-"""Rummagarr 1.21.2: exit during a share scan, and a clear helper path error."""
+"""Rummagarr 1.21.2 and 1.21.3: exit during a share scan, and a clear helper path error."""
 
 from __future__ import annotations
 
 import asyncio
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
 
 from changelog_notes import changelog_section
+from process_launch import popen_hidden
 from tests.conftest import make_worker
 from updater import update_helper_script
-from worker import daemon_share_executor, release_share_executor
+from worker import release_share_executor, share_scan_executor
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_version_and_changelog_describe_the_prompt_exit():
-    assert (ROOT / "VERSION").read_text(encoding="utf-8").strip() == "1.21.2"
-    section = changelog_section((ROOT / "CHANGELOG.md").read_text(encoding="utf-8"), "1.21.2")
-    assert "executor.shutdown" in section
+    assert (ROOT / "VERSION").read_text(encoding="utf-8").strip() == "1.21.3"
+    text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    previous = changelog_section(text, "1.21.2")
+    assert "executor.shutdown" in previous
+    section = changelog_section(text, "1.21.3")
+    assert "does not join" in section
     assert "60 second" in section
-    assert "daemon" in section
-    assert "folder, not a file" in section or "a folder" in section
-    assert "null-valued expression" in section
-    assert "SHA-256 check is otherwise unchanged" in section
+    assert "app still running after 60s, continuing" in section
+    assert "<1.8" in section
+    assert "executor_factory" in section
+    assert "checksum is missing" in section or "installer checksum" in section
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert "**Version 1.21.2.**" in readme
-    assert "Version 1.21.2 closes promptly" in readme
+    assert "**Version 1.21.3.**" in readme
+    assert "Version 1.21.3 closes even when a share scan" in readme
+    source = (ROOT / "worker.py").read_text(encoding="utf-8")
+    assert "_threads_queues" not in source
+    assert "from concurrent.futures.thread import" not in source
+    assert "executor_factory=share_scan_executor" in source
+    assert "aioslsk>=1.6.3,<1.8" in (ROOT / "requirements.txt").read_text(encoding="utf-8")
 
 
 def test_helper_rejects_a_folder_before_hashing():
@@ -41,7 +52,7 @@ def test_helper_rejects_a_folder_before_hashing():
     assert "PathType Container" in script
 
 
-def test_share_scan_threads_are_daemons_and_shutdown_does_not_wait():
+def test_share_scan_shutdown_returns_while_a_job_is_running():
     started = threading.Event()
     release = threading.Event()
 
@@ -49,39 +60,61 @@ def test_share_scan_threads_are_daemons_and_shutdown_does_not_wait():
         started.set()
         release.wait(30)
 
-    pool = daemon_share_executor()
+    pool = share_scan_executor()
     try:
         pool.submit(slow)
         assert started.wait(2)
         assert pool._threads
         assert all(thread.daemon for thread in pool._threads)
         began = time.monotonic()
-        pool.shutdown(wait=False, cancel_futures=True)
+        pool.shutdown(wait=True)
         assert time.monotonic() - began < 1
     finally:
         release.set()
 
 
+def test_interpreter_exit_does_not_wait_for_a_share_scan():
+    """A scan already running must not be joined when the process ends.
+
+    CPython joins ThreadPoolExecutor workers at interpreter shutdown even after
+    shutdown(wait=False). This runs the real pool in a child process.
+    """
+    code = """
+import time
+from worker import share_scan_executor
+pool = share_scan_executor()
+pool.submit(lambda: time.sleep(8))
+time.sleep(0.3)
+pool.shutdown(wait=False, cancel_futures=True)
+"""
+    began = time.monotonic()
+    proc = popen_hidden([sys.executable, "-c", code], cwd=ROOT)
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+        raise AssertionError(f"interpreter exit waited for the share scan ({time.monotonic() - began:.1f}s)")
+    assert proc.returncode == 0
+    assert time.monotonic() - began < 3
+
+
 def test_stop_soulseek_does_not_wait_for_the_share_scan(tmp_path):
     worker = make_worker(tmp_path)
-    calls = []
-
-    class Executor:
-        def shutdown(self, wait: bool = True, cancel_futures: bool = False) -> None:
-            calls.append(wait)
-            if wait:
-                time.sleep(30)
-
-    class Shares:
-        executor = Executor()
+    pool = share_scan_executor()
+    release = threading.Event()
+    pool.submit(lambda: release.wait(8))
+    assert pool._threads
+    time.sleep(0.2)
 
     class Client:
         def __init__(self) -> None:
-            self.shares = Shares()
+            self.shares = type("Shares", (), {"executor": pool})()
 
         async def stop(self) -> None:
+            # aioslsk SharesManager.stop calls shutdown() and waits by default.
             if self.shares.executor is not None:
-                self.shares.executor.shutdown(wait=True)
+                self.shares.executor.shutdown()
 
     async def run() -> float:
         worker.client = Client()
@@ -92,11 +125,11 @@ def test_stop_soulseek_does_not_wait_for_the_share_scan(tmp_path):
 
     try:
         elapsed = asyncio.run(run())
-        assert elapsed < 5
-        assert True not in calls
+        assert elapsed < 3
         assert worker.client is None
         assert worker._share_task is None
     finally:
+        release.set()
         worker.close()
 
 
@@ -115,6 +148,7 @@ def test_release_share_executor_shuts_down_without_waiting():
         shares = Shares()
 
     client = Client()
+    kept = client.shares.executor
     release_share_executor(client)
-    assert client.shares.executor is None
+    assert client.shares.executor is kept
     assert seen == {"wait": False, "cancel": True}

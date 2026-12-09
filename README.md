@@ -7,7 +7,7 @@ Rummagarr is a Windows desktop app that fills Lidarr's missing albums and tracks
 [![License: personal use](https://img.shields.io/badge/license-personal%20use-blue)](LICENSE.txt)
 [![CI](https://img.shields.io/github/actions/workflow/status/T2112/Rummagarr/windows-installer.yml?branch=main&label=CI)](https://github.com/T2112/Rummagarr/actions/workflows/windows-installer.yml)
 
-**Version 1.21.2.** The public repository is [T2112/Rummagarr](https://github.com/T2112/Rummagarr).
+**Version 1.21.3.** The public repository is [T2112/Rummagarr](https://github.com/T2112/Rummagarr).
 
 **Names.** Rummagarr is the product. This repository was formerly T2112/lidarr-soulseek (old URLs redirect). The sister project Shellmason lives at [T2112/Shellmason](https://github.com/T2112/Shellmason) (formerly ps-gui-builder).
 
@@ -166,6 +166,8 @@ This cannot be cross-compiled from Linux. PyInstaller builds for the OS it runs 
 `python main.py` still runs the worker without the window, for the original script install below.
 
 ## Recent changes
+
+Version 1.21.3 closes even when a share scan is already walking a large library. The scan threads are not joined when the process exits. If the app is still running after the helper's 60 second wait, the helper log says `app still running after 60s, continuing`. A missing installer checksum is logged and the previous app is started again. The SHA-256 check still fails closed.
 
 Version 1.21.2 closes promptly. A share scan no longer keeps the process alive after the window closes, so an update helper waiting 60 seconds sees the app exit before it starts the installer. If the helper is pointed at a folder or a missing file, the log says that in plain language and does not start the installer. The SHA-256 check is unchanged.
 

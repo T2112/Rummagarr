@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import queue
 import re
 import shutil
 import threading
 import time
-import weakref
-from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures.thread import _threads_queues, _worker
+from concurrent.futures import Executor, Future
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -297,55 +297,99 @@ _DOWNLOAD_ATTEMPTS = 3
 _COMMAND_FAILED = {"failed", "aborted", "cancelled", "canceled", "timeout"}
 
 
-class _DaemonShareExecutor(ThreadPoolExecutor):
-    """Share-scan pool whose threads do not keep the process alive.
+class ShareScanExecutor(Executor):
+    """Run share scans on daemon threads the interpreter does not join.
 
-    aioslsk's SharesManager.stop calls ``shutdown()`` and waits for the pool.
-    A scan of a large library holds that wait for longer than the update
-    helper's 60 second limit. These threads are daemons, and shutdown is told
-    not to wait, so an in-progress scan cannot block exit.
+    ``ThreadPoolExecutor`` records each worker in a private map, and CPython
+    joins that map during shutdown even when the threads are daemons and
+    ``shutdown(wait=False)`` was used. A directory walk already in progress
+    then holds the process past the update helper's 60 second wait. This pool
+    owns its queue. ``shutdown`` returns immediately, including when aioslsk
+    calls it with the default ``wait=True``.
     """
 
-    def _adjust_thread_count(self) -> None:
-        if self._idle_semaphore.acquire(timeout=0):
+    def __init__(self, max_workers: int | None = None) -> None:
+        workers = max_workers or min(32, (os.cpu_count() or 1) + 4)
+        self._max_workers = max(1, int(workers))
+        self._queue: queue.Queue = queue.Queue()
+        self._lock = threading.Lock()
+        self._threads: list[threading.Thread] = []
+        self._shutdown = False
+
+    def submit(self, fn, /, *args, **kwargs):
+        future: Future = Future()
+        with self._lock:
+            if self._shutdown:
+                future.set_exception(RuntimeError("share scan has stopped"))
+                return future
+            self._start_worker()
+        self._queue.put((future, fn, args, kwargs))
+        return future
+
+    def _start_worker(self) -> None:
+        self._threads = [thread for thread in self._threads if thread.is_alive()]
+        if len(self._threads) >= self._max_workers:
             return
+        thread = threading.Thread(
+            target=self._worker,
+            name=f"rummagarr-share-{len(self._threads)}",
+            daemon=True,
+        )
+        thread.start()
+        self._threads.append(thread)
 
-        def weakref_cb(_, q=self._work_queue):
-            q.put(None)
+    def _worker(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            future, fn, args, kwargs = item
+            if not future.set_running_or_notify_cancel():
+                continue
+            try:
+                result = fn(*args, **kwargs)
+            except BaseException as exc:
+                future.set_exception(exc)
+            else:
+                future.set_result(result)
 
-        if len(self._threads) < self._max_workers:
-            thread = threading.Thread(
-                name=f"{self._thread_name_prefix}_{len(self._threads)}",
-                target=_worker,
-                args=(
-                    weakref.ref(self, weakref_cb),
-                    self._work_queue,
-                    self._initializer,
-                    self._initargs,
-                ),
-                daemon=True,
-            )
-            thread.start()
-            self._threads.add(thread)
-            _threads_queues[thread] = self._work_queue
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        # wait is ignored. aioslsk SharesManager.stop calls shutdown() and would
+        # otherwise block until a scan of a large library finishes.
+        del wait
+        with self._lock:
+            already = self._shutdown
+            self._shutdown = True
+            workers = list(self._threads)
+        if cancel_futures:
+            while True:
+                try:
+                    item = self._queue.get_nowait()
+                except queue.Empty:
+                    break
+                if item is not None:
+                    item[0].cancel()
+        if not already:
+            for _thread in workers:
+                self._queue.put(None)
 
 
-def daemon_share_executor() -> ThreadPoolExecutor:
-    """A new daemon pool. aioslsk calls this once when the client starts."""
-    return _DaemonShareExecutor(thread_name_prefix="rummagarr-share")
+def share_scan_executor() -> ShareScanExecutor:
+    """A new scan pool. aioslsk calls this once when the client starts."""
+    return ShareScanExecutor()
 
 
 def release_share_executor(client) -> None:
-    """Drop the share-scan pool without waiting for the current scan.
+    """Ask the share-scan pool to stop without waiting for the current scan.
 
-    Clearing ``shares.executor`` first means ``SharesManager.stop`` does not
-    call ``shutdown(wait=True)`` on this pool.
+    The pool stays on the client. ``executor_factory`` is how aioslsk is given
+    this pool, and its ``stop`` calls ``shutdown()`` again. That second call
+    returns immediately.
     """
     shares = getattr(client, "shares", None)
     executor = getattr(shares, "executor", None) if shares is not None else None
     if executor is None:
         return
-    shares.executor = None
     try:
         executor.shutdown(wait=False, cancel_futures=True)
     except TypeError:
@@ -2327,7 +2371,7 @@ class Worker:
     async def start_soulseek(self) -> None:
         self.client = SoulSeekClient(
             build_slsk_settings(self.cfg),
-            executor_factory=daemon_share_executor,
+            executor_factory=share_scan_executor,
         )
         # Install before login. The server reader starts at the end of login and
         # can deliver distributed searches before this function continues.

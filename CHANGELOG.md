@@ -12,6 +12,17 @@ All notable changes to this project are documented here.
 - The installer id and the program mutex are unchanged, so this setup replaces the existing install instead of sitting beside it, and a running copy still closes for the upgrade.
 - Releases keep publishing `Rummagarr-Setup-<version>.exe` only. An installed 1.10.0 through 1.12.x looks for that file first, so it can update. A 1.9.4 or earlier install looks only for `LidarrSoulseek-Setup-<version>.exe`, which 1.19.0 stopped publishing. That install needs one manual download of the current setup.
 
+## [1.21.3] — 2026-12-09
+
+### Fixed
+
+- Closing the window during a share scan no longer holds the process until the scan finishes. 1.21.2 marked the scan threads as daemons, but it still registered them with CPython's thread-pool exit hook. That hook joins the threads when the interpreter exits, daemon or not, so a directory walk already in progress could still run past the update helper's 60 second wait. The scan now uses its own queue and plain daemon threads that the interpreter does not join. `shutdown` returns immediately, including the `shutdown()` call aioslsk makes. An in-progress scan cannot hold exit.
+- If Rummagarr is still running when the helper has waited 60 seconds, the helper logs `app still running after 60s, continuing` and goes on. A missing or empty installer checksum is checked inside that same path, so the reason is written to `%LOCALAPPDATA%\Rummagarr\update-helper.log` and the previous app is started again. The installer is not started. The SHA-256 check still fails closed.
+
+### Changed
+
+- aioslsk is pinned to `>=1.6.3,<1.8`. The scan pool is passed through aioslsk's `executor_factory` argument.
+
 ## [1.21.2] — 2026-12-09
 
 ### Fixed

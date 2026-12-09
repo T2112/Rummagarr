@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_version_and_changelog_cover_the_silent_upgrade():
-    assert (ROOT / "VERSION").read_text(encoding="utf-8").strip() == "1.21.2"
+    assert (ROOT / "VERSION").read_text(encoding="utf-8").strip() == "1.21.3"
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     section = changelog_section(changelog, "1.21.1")
     assert "## [1.21.1] — 2026-12-08" in section
@@ -31,7 +31,7 @@ def test_version_and_changelog_cover_the_silent_upgrade():
     assert "SHA-256 check is unchanged" in section
     assert "%LOCALAPPDATA%\\Programs\\Lidarr Soulseek" in section
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert "**Version 1.21.2.**" in readme
+    assert "**Version 1.21.3.**" in readme
     assert "/VERYSILENT" in readme
     assert "/FORCECLOSEAPPLICATIONS" in readme
     assert "/NORESTARTAPPLICATIONS" in readme
@@ -282,6 +282,10 @@ def test_helper_script_takes_parameters_and_uses_a_bom(tmp_path, monkeypatch):
     assert script.index("The installer path is a folder, not a file") < script.index("Get-FileHash")
     assert "The installer file is missing, so it was not started" in script
     assert "The installer could not be hashed, so it was not started" in script
+    assert "app still running after 60s, continuing" in script
+    assert script.index("app still running after 60s, continuing") < script.index("Get-FileHash")
+    assert "The installer checksum is missing, so it was not started" in script
+    assert "Mandatory = $true)][string]$ExpectedSha256" not in script
     assert "You cannot call a method on a null-valued expression" not in script
     assert script.index("Get-FileHash") < script.index("-PassThru")
     assert "$null = $proc.Handle" in script
