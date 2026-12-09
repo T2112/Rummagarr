@@ -6,6 +6,9 @@ import re
 import shutil
 import threading
 import time
+import weakref
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures.thread import _threads_queues, _worker
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -292,6 +295,63 @@ _SEARCH_SEND_TIMEOUT = 20.0
 _FREE_SLOT_GRACE = 3.0
 _DOWNLOAD_ATTEMPTS = 3
 _COMMAND_FAILED = {"failed", "aborted", "cancelled", "canceled", "timeout"}
+
+
+class _DaemonShareExecutor(ThreadPoolExecutor):
+    """Share-scan pool whose threads do not keep the process alive.
+
+    aioslsk's SharesManager.stop calls ``shutdown()`` and waits for the pool.
+    A scan of a large library holds that wait for longer than the update
+    helper's 60 second limit. These threads are daemons, and shutdown is told
+    not to wait, so an in-progress scan cannot block exit.
+    """
+
+    def _adjust_thread_count(self) -> None:
+        if self._idle_semaphore.acquire(timeout=0):
+            return
+
+        def weakref_cb(_, q=self._work_queue):
+            q.put(None)
+
+        if len(self._threads) < self._max_workers:
+            thread = threading.Thread(
+                name=f"{self._thread_name_prefix}_{len(self._threads)}",
+                target=_worker,
+                args=(
+                    weakref.ref(self, weakref_cb),
+                    self._work_queue,
+                    self._initializer,
+                    self._initargs,
+                ),
+                daemon=True,
+            )
+            thread.start()
+            self._threads.add(thread)
+            _threads_queues[thread] = self._work_queue
+
+
+def daemon_share_executor() -> ThreadPoolExecutor:
+    """A new daemon pool. aioslsk calls this once when the client starts."""
+    return _DaemonShareExecutor(thread_name_prefix="rummagarr-share")
+
+
+def release_share_executor(client) -> None:
+    """Drop the share-scan pool without waiting for the current scan.
+
+    Clearing ``shares.executor`` first means ``SharesManager.stop`` does not
+    call ``shutdown(wait=True)`` on this pool.
+    """
+    shares = getattr(client, "shares", None)
+    executor = getattr(shares, "executor", None) if shares is not None else None
+    if executor is None:
+        return
+    shares.executor = None
+    try:
+        executor.shutdown(wait=False, cancel_futures=True)
+    except TypeError:
+        executor.shutdown(wait=False)
+    except Exception:
+        log.exception("Could not release the share scan")
 
 
 def install_responsive_share_scan(client) -> None:
@@ -2265,7 +2325,10 @@ class Worker:
         self._loop_beat = time.monotonic()
 
     async def start_soulseek(self) -> None:
-        self.client = SoulSeekClient(build_slsk_settings(self.cfg))
+        self.client = SoulSeekClient(
+            build_slsk_settings(self.cfg),
+            executor_factory=daemon_share_executor,
+        )
         # Install before login. The server reader starts at the end of login and
         # can deliver distributed searches before this function continues.
         install_responsive_share_scan(self.client)
@@ -2343,13 +2406,23 @@ class Worker:
         for task in pending:
             task.cancel()
         if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+            _done, still = await asyncio.wait(pending, timeout=2)
+            for task in still:
+                log.info("Left %s running so the app can exit", task.get_name() or "a Soulseek task")
         self._share_task = None
         self._housekeeping_task = None
-        if self.client:
-            cancel_share_queries(self.client)
-            await self.client.stop()
-            self.client = None
+        client = self.client
+        self.client = None
+        if client is None:
+            return
+        release_share_executor(client)
+        cancel_share_queries(client)
+        try:
+            await asyncio.wait_for(client.stop(), timeout=10)
+        except asyncio.TimeoutError:
+            log.warning("Soulseek did not finish stopping within 10s. The app will exit anyway.")
+        except Exception:
+            log.exception("Error while stopping Soulseek")
 
     async def run_forever(self, *, autostart: bool = True) -> None:
         if autostart and self.control.is_stopped():

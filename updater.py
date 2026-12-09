@@ -720,11 +720,24 @@ try {
     while ((Get-Process -Id $ProcessId -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) {
         Start-Sleep -Milliseconds 200
     }
-    if (-not (Test-Path -LiteralPath $InstallerPath)) {
-        Start-PreviousApp "The installer is missing, so it was not started: $InstallerPath"
+    if ([string]::IsNullOrWhiteSpace($InstallerPath)) {
+        Start-PreviousApp "The installer path is empty, so it was not started."
         exit 1
     }
-    $actual = (Get-FileHash -LiteralPath $InstallerPath -Algorithm SHA256).Hash
+    if (Test-Path -LiteralPath $InstallerPath -PathType Container) {
+        Start-PreviousApp "The installer path is a folder, not a file, so it was not started: $InstallerPath"
+        exit 1
+    }
+    if (-not (Test-Path -LiteralPath $InstallerPath -PathType Leaf)) {
+        Start-PreviousApp "The installer file is missing, so it was not started: $InstallerPath"
+        exit 1
+    }
+    $hashResult = Get-FileHash -LiteralPath $InstallerPath -Algorithm SHA256
+    if ($null -eq $hashResult -or [string]::IsNullOrWhiteSpace([string]$hashResult.Hash)) {
+        Start-PreviousApp "The installer could not be hashed, so it was not started: $InstallerPath"
+        exit 1
+    }
+    $actual = $hashResult.Hash
     if ($actual.ToLowerInvariant() -ne $ExpectedSha256.Trim().ToLowerInvariant()) {
         Start-PreviousApp "The installer hash does not match. Expected $ExpectedSha256, got $actual. The installer was not started."
         exit 1

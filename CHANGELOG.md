@@ -12,6 +12,13 @@ All notable changes to this project are documented here.
 - The installer id and the program mutex are unchanged, so this setup replaces the existing install instead of sitting beside it, and a running copy still closes for the upgrade.
 - Releases keep publishing `Rummagarr-Setup-<version>.exe` only. An installed 1.10.0 through 1.12.x looks for that file first, so it can update. A 1.9.4 or earlier install looks only for `LidarrSoulseek-Setup-<version>.exe`, which 1.19.0 stopped publishing. That install needs one manual download of the current setup.
 
+## [1.21.2] — 2026-12-09
+
+### Fixed
+
+- Closing the window no longer leaves the Rummagarr process running for about two minutes. aioslsk cancels its tasks, then `SharesManager.stop` calls `executor.shutdown()` and waits for the share-scan pool. Those threads are not daemons, so the process stays up after the window is gone. A large scan takes longer than the update helper's 60 second wait, and the installer then force-closes the app. The share scan now runs on daemon threads. Shutdown drops that pool without waiting, gives a cancelled scan two seconds to notice, and gives the Soulseek client ten seconds to disconnect. An in-progress scan cannot hold the process open. Exit stays well under 60 seconds, so the helper can see the process end before it starts the installer.
+- A helper failure that points at a folder, a missing file, or an empty path now says so in `%LOCALAPPDATA%\Rummagarr\update-helper.log`. `Get-FileHash` is only called on a file. A folder used to make PowerShell log `You cannot call a method on a null-valued expression`. The installer is still not started, and the previous app is started again. A hash that cannot be read is the same failure. The SHA-256 check is otherwise unchanged.
+
 ## [1.21.1] — 2026-12-08
 
 ### Fixed

@@ -7,7 +7,7 @@ Rummagarr is a Windows desktop app that fills Lidarr's missing albums and tracks
 [![License: personal use](https://img.shields.io/badge/license-personal%20use-blue)](LICENSE.txt)
 [![CI](https://img.shields.io/github/actions/workflow/status/T2112/Rummagarr/windows-installer.yml?branch=main&label=CI)](https://github.com/T2112/Rummagarr/actions/workflows/windows-installer.yml)
 
-**Version 1.21.1.** The public repository is [T2112/Rummagarr](https://github.com/T2112/Rummagarr).
+**Version 1.21.2.** The public repository is [T2112/Rummagarr](https://github.com/T2112/Rummagarr).
 
 **Names.** Rummagarr is the product. This repository was formerly T2112/lidarr-soulseek (old URLs redirect). The sister project Shellmason lives at [T2112/Shellmason](https://github.com/T2112/Shellmason) (formerly ps-gui-builder).
 
@@ -166,6 +166,8 @@ This cannot be cross-compiled from Linux. PyInstaller builds for the OS it runs 
 `python main.py` still runs the worker without the window, for the original script install below.
 
 ## Recent changes
+
+Version 1.21.2 closes promptly. A share scan no longer keeps the process alive after the window closes, so an update helper waiting 60 seconds sees the app exit before it starts the installer. If the helper is pointed at a folder or a missing file, the log says that in plain language and does not start the installer. The SHA-256 check is unchanged.
 
 Version 1.21.1 fixes a silent upgrade that exited with code 1 while Rummagarr was open. Update now stops active downloads, leaves or deletes partial files on purpose, and exits before the installer starts. The installer closes an open copy instead of cancelling. The firewall task does not show a message box during a silent install. An existing firewall rule is updated or left as it is. Check for updates logs the current version, the latest version, and whether the app is up to date, an update is available, or the check failed. The SHA-256 check is unchanged. An existing install stays in `%LOCALAPPDATA%\Programs\Lidarr Soulseek`.
 
