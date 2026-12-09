@@ -278,8 +278,14 @@ def test_helper_script_takes_parameters_and_uses_a_bom(tmp_path, monkeypatch):
     assert "$InstallerPath" in script
     assert "$ExpectedSha256" in script
     assert "Get-FileHash" in script
-    assert "-Wait" in script
+    assert script.index("Get-FileHash") < script.index("-PassThru")
+    assert "$null = $proc.Handle" in script
+    assert "WaitForExit" in script
+    assert script.index("$null = $proc.Handle") < script.index("WaitForExit")
+    assert script.index("WaitForExit") < script.index("$proc.ExitCode")
     assert "-PassThru" in script
+    assert "-Wait -PassThru" not in script
+    assert "$code = 1" not in script
     assert "update-helper.log" in script
     assert "Start-Process -FilePath $AppPath" in script
     assert curly not in script
@@ -325,11 +331,29 @@ def test_helper_script_takes_parameters_and_uses_a_bom(tmp_path, monkeypatch):
 
     ensure_helper_stays_up(Alive())
 
+    import os
+    import time
+
     folder = tmp_path / "rummagarr-update-abc"
     folder.mkdir()
     (folder / "Rummagarr-Setup-1.21.1.exe").write_bytes(b"setup")
     (folder / "rummagarr-update-launch.ps1").write_text("helper", encoding="utf-8")
     (tmp_path / "keep.txt").write_text("keep", encoding="utf-8")
+    fresh = tmp_path / "rummagarr-update-fresh"
+    fresh.mkdir()
+    (fresh / "setup.exe").write_bytes(b"new")
+    assert cleanup_update_files(tmp_path) == 0
+    assert folder.is_dir()
+    assert fresh.is_dir()
+    old = time.time() - (2 * 60 * 60)
+    os.utime(folder, (old, old))
+    for child in folder.iterdir():
+        os.utime(child, (old, old))
+    monkeypatch.setattr("updater._folder_in_use", lambda path: path == folder)
+    assert cleanup_update_files(tmp_path) == 0
+    assert folder.is_dir()
+    monkeypatch.setattr("updater._folder_in_use", lambda path: False)
     assert cleanup_update_files(tmp_path) == 1
     assert not folder.exists()
+    assert fresh.is_dir()
     assert (tmp_path / "keep.txt").is_file()

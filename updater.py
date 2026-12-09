@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
@@ -737,13 +738,21 @@ try {
         "/FORCECLOSEAPPLICATIONS",
         "/NORESTARTAPPLICATIONS"
     )
-    $proc = Start-Process -FilePath $InstallerPath -ArgumentList $arguments -Wait -PassThru
+    $proc = Start-Process -FilePath $InstallerPath -ArgumentList $arguments -PassThru
     if ($null -eq $proc) {
         Start-PreviousApp "The installer did not start."
         exit 1
     }
+    # PowerShell 5.1 leaves ExitCode empty unless Handle is read before the wait.
+    # An empty code must not be treated as a failure: that starts the previous
+    # app as well as the new one.
+    $null = $proc.Handle
+    $proc.WaitForExit() | Out-Null
     $code = $proc.ExitCode
-    if ($null -eq $code) { $code = 1 }
+    if ($null -eq $code) {
+        Write-UpdateLog "The installer finished without an exit code. The previous app was not started again."
+        exit 0
+    }
     if ($code -ne 0) {
         Start-PreviousApp "The installer exited with code $code."
         exit $code
@@ -836,17 +845,71 @@ def running_app_path() -> str:
     return ""
 
 
-def cleanup_update_files(temp_root: Path | None = None) -> int:
+# A second copy can open while the helper is still using the update folder.
+_UPDATE_FILE_MIN_AGE_SECONDS = 60 * 60
+
+
+def _folder_in_use(folder: Path) -> bool:
+    """True when a file in the folder cannot be moved aside.
+
+    Windows refuses that rename while the helper or the installer has the file
+    open. The age check is what protects a folder that is still new.
+    """
+    try:
+        files = [path for path in folder.rglob("*") if path.is_file()]
+    except OSError:
+        return True
+    for path in files:
+        probe = path.with_name(f".{path.name}.inuse")
+        try:
+            os.replace(path, probe)
+        except OSError:
+            return True
+        try:
+            os.replace(probe, path)
+        except OSError:
+            return True
+    return False
+
+
+def _folder_age_seconds(folder: Path, now: float) -> float:
+    newest = folder.stat().st_mtime
+    try:
+        for path in folder.rglob("*"):
+            try:
+                newest = max(newest, path.stat().st_mtime)
+            except OSError:
+                return 0.0
+    except OSError:
+        return 0.0
+    return max(0.0, now - newest)
+
+
+def cleanup_update_files(temp_root: Path | None = None, *, now: float | None = None) -> int:
     """Remove update helpers and installers left in the temp folder.
 
-    The next launch of the app does this. A file that is still open is left.
+    A folder newer than an hour is left, and so is a folder whose files cannot
+    be moved. That keeps a running helper's installer in place when another
+    copy of the app opens.
     """
     root = Path(temp_root) if temp_root is not None else Path(tempfile.gettempdir())
     if not root.is_dir():
         return 0
+    moment = time.time() if now is None else now
     removed = 0
     for folder in root.glob("rummagarr-update-*"):
         if not folder.is_dir():
+            continue
+        try:
+            age = _folder_age_seconds(folder, moment)
+        except OSError:
+            log.info("Left leftover update files %s", folder)
+            continue
+        if age < _UPDATE_FILE_MIN_AGE_SECONDS:
+            log.info("Left recent update files %s", folder)
+            continue
+        if _folder_in_use(folder):
+            log.info("Left in-use update files %s", folder)
             continue
         try:
             shutil.rmtree(folder)
