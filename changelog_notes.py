@@ -25,8 +25,11 @@ def install_instructions(version: str) -> str:
         f"Rummagarr-Setup-{version}.exe.sha256 is the SHA-256 checksum of the installer. "
         "The in-app update checks that file and stops if it is missing or does not match.\n"
         "\n"
-        "Installed copies of 1.20.0 and earlier still run the old updater, which skips a missing checksum. "
-        "This protection starts with the first release that includes this code.\n"
+        "Installed copies of 1.20.0 and earlier still run the old updater. "
+        "The checksum protection starts working only after they install 1.21.0.\n"
+        "\n"
+        "The installer is not code-signed. "
+        "The checksum shows that the download is intact. It does not show who made it.\n"
         "\n"
         "ffmpeg is separate if you want FLAC converted to MP3: winget install Gyan.FFmpeg."
     )

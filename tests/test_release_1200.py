@@ -666,4 +666,4 @@ def test_changelog_and_readme_describe_the_hold():
     text = (ROOT / "README.md").read_text(encoding="utf-8")
     assert "Version 1.20.0" in text
     assert "does not answer the private message" in text
-    assert (ROOT / "VERSION").read_text(encoding="utf-8").strip() == "1.20.0"
+    assert (ROOT / "VERSION").read_text(encoding="utf-8").strip() == "1.21.0"

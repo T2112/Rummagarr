@@ -510,6 +510,10 @@ def test_release_workflow_publishes_a_checksum_for_every_installer():
     assert "does not match its checksum" in workflow
     assert "--draft" in workflow
     assert "--draft=false" in workflow
+    assert "isDraft" in workflow
+    assert "already published" in workflow
+    assert "try ${attempt} of 5" in workflow
+    assert workflow.index("isDraft") < workflow.index('gh release edit "$tag" --draft')
     assert workflow.index("gh release download") < workflow.index("--draft=false")
 
 
@@ -692,15 +696,26 @@ def test_recheck_refuses_a_changed_installer_before_launch(tmp_path, monkeypatch
 
 
 def test_notes_say_older_installs_still_run_the_old_updater():
-    from changelog_notes import install_instructions
+    from changelog_notes import changelog_section, install_instructions
 
-    notes = install_instructions("9.9.9")
+    notes = install_instructions("1.21.0")
     assert "1.20.0" in notes
+    assert "1.21.0" in notes
     assert "old updater" in notes
+    assert "not code-signed" in notes
+    assert "intact" in notes
     changelog = (Path(__file__).resolve().parents[1] / "CHANGELOG.md").read_text(encoding="utf-8")
-    unreleased = changelog.split("## [1.20.0]", 1)[0]
-    assert "v1.20.0 and earlier" in unreleased
-    assert "old updater" in unreleased
+    section = changelog_section(changelog, "1.21.0")
+    assert "v1.20.0 and earlier" in section
+    assert "old updater" in section
+    assert "only after they install 1.21.0" in section
+    assert "not code-signed" in section
+    assert "intact" in section
+    assert "hashed again" in section
+    assert "github.com" in section
+    assert "started again" in section
+    assert "already published" in section
+    assert (Path(__file__).resolve().parents[1] / "VERSION").read_text(encoding="utf-8").strip() == "1.21.0"
 
 
 def test_installer_launch_is_a_silent_upgrade(tmp_path):

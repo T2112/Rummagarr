@@ -87,9 +87,16 @@ jobs:
           fi
           notes_file=$(mktemp)
           python3 scripts/release_notes.py --version "$version" > "$notes_file"
-          # Stay a draft until the uploaded bytes are checked. releases/latest
-          # ignores drafts, so Check for updates will not offer this build yet.
+          # A new release stays a draft until the uploaded bytes are checked.
+          # releases/latest ignores drafts, so Check for updates will not offer
+          # this build yet. An already published tag is left alone: editing it
+          # back to a draft would unpublish the live installer.
           if gh release view "$tag" >/dev/null 2>&1; then
+            draft=$(gh release view "$tag" --json isDraft --jq '.isDraft')
+            if [ "$draft" != "true" ]; then
+              echo "Release ${tag} is already published. Leaving it unchanged and not uploading." >&2
+              exit 1
+            fi
             gh release edit "$tag" --draft --notes-file "$notes_file"
             gh release upload "$tag" \
               "$asset" "${asset}.sha256" \
@@ -113,12 +120,26 @@ jobs:
           tag="v${version}"
           name="Rummagarr-Setup-${version}.exe"
           work=$(mktemp -d)
-          gh release download "$tag" \
-            --pattern "$name" \
-            --pattern "${name}.sha256" \
-            --dir "$work" \
-            --clobber
-          if [ ! -s "$work/$name" ] || [ ! -s "$work/${name}.sha256" ]; then
+          downloaded=0
+          for attempt in 1 2 3 4 5; do
+            rm -rf "$work"
+            mkdir -p "$work"
+            if gh release download "$tag" \
+                --pattern "$name" \
+                --pattern "${name}.sha256" \
+                --dir "$work" \
+                --clobber \
+              && [ -s "$work/$name" ] \
+              && [ -s "$work/${name}.sha256" ]; then
+              downloaded=1
+              break
+            fi
+            echo "Draft assets were not ready (try ${attempt} of 5)." >&2
+            if [ "$attempt" -lt 5 ]; then
+              sleep $((attempt * 2))
+            fi
+          done
+          if [ "$downloaded" != "1" ]; then
             echo "Draft release is missing ${name} or its checksum. It was not published." >&2
             exit 1
           fi

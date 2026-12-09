@@ -7,7 +7,7 @@ Rummagarr is a Windows desktop app that fills Lidarr's missing albums and tracks
 [![License: personal use](https://img.shields.io/badge/license-personal%20use-blue)](LICENSE.txt)
 [![CI](https://img.shields.io/github/actions/workflow/status/T2112/Rummagarr/windows-installer.yml?branch=main&label=CI)](https://github.com/T2112/Rummagarr/actions/workflows/windows-installer.yml)
 
-**Version 1.20.0.** The public repository is [T2112/Rummagarr](https://github.com/T2112/Rummagarr).
+**Version 1.21.0.** The public repository is [T2112/Rummagarr](https://github.com/T2112/Rummagarr).
 
 **Names.** Rummagarr is the product. This repository was formerly T2112/lidarr-soulseek (old URLs redirect). The sister project Shellmason lives at [T2112/Shellmason](https://github.com/T2112/Shellmason) (formerly ps-gui-builder).
 
@@ -57,7 +57,7 @@ Unblock-File .\Rummagarr-Setup-<version>.exe
 
 Help → Check for updates installs a newer release only after the download matches the SHA-256 file on that same GitHub release (`Rummagarr-Setup-<version>.exe.sha256`). The update fails closed. If the checksum is missing, cannot be fetched, cannot be parsed, or does not match, Rummagarr stops. It does not install the file or start it. It deletes the download and shows an error that the update was blocked because it could not be verified, with a link to the [releases page](https://github.com/T2112/Rummagarr/releases/latest) for a manual download.
 
-That checksum comes from the same GitHub release as the installer. It verifies integrity: the bytes match what the release published. It does not verify authenticity. The installer is not code-signed.
+That checksum comes from the same GitHub release as the installer. It shows the download is intact. It does not show who made the installer. The installer is not code-signed. Copies on 1.20.0 and earlier still run the old updater. The checksum check starts working only after they install 1.21.0.
 
 ## Tech stack
 
@@ -74,7 +74,7 @@ That checksum comes from the same GitHub release as the installer. It verifies i
 - Config, the database, and `rummagarr.log` stay in `%LOCALAPPDATA%\Rummagarr`. A config that already names `lidarr-soulseek.log` keeps that file.
 - Bridge mode (`lidarr_bridge.py`) serves Torznab and a qBittorrent 2.11.2-compatible API on this PC.
 - The installed app updates itself from GitHub Releases on T2112/Rummagarr. The client follows a redirect if GitHub moves the repository. The installer runs only after its SHA-256 matches the checksum on that release.
-- Pull requests and pushes to `main` run the tests and upload `Rummagarr-Setup-<version>.exe` as a workflow artifact. A `v<version>` tag creates a draft release, uploads that installer and `Rummagarr-Setup-<version>.exe.sha256`, downloads those draft assets, and publishes the release only after they match. Check for updates reads the latest published release, which does not include drafts.
+- Pull requests and pushes to `main` run the tests and upload `Rummagarr-Setup-<version>.exe` as a workflow artifact. A `v<version>` tag creates a draft release, uploads that installer and `Rummagarr-Setup-<version>.exe.sha256`, downloads those draft assets, and publishes the release only after they match. If that tag is already published, the workflow leaves the live release alone and fails. Check for updates reads the latest published release, which does not include drafts.
 
 ## Changelog and issues
 
@@ -134,13 +134,15 @@ dist\Rummagarr-Setup-1.11.0.exe
 
 The same steps run in GitHub Actions (`.github/workflows/windows-installer.yml`) on `windows-latest`. Pull requests and pushes to `main` upload the installer as a workflow artifact.
 
-To publish a public download, push a tag `v<version>` that matches the `VERSION` file (for example `v1.19.0`). That run creates a GitHub Release and attaches `Rummagarr-Setup-<version>.exe`. The release notes are the matching section of `CHANGELOG.md`, followed by the install instructions. The release fails if that section is missing. You can also publish the version already in `VERSION` without making the tag yourself: **Actions → Windows installer → Run workflow**, and choose the `main` branch. If that release already exists, the workflow replaces the installer and the notes.
+To publish a public download, push a tag `v<version>` that matches the `VERSION` file (for example `v1.21.0`). That run of `.github/workflows/windows-installer.yml` (Actions name: Windows installer) creates a draft GitHub Release, attaches `Rummagarr-Setup-<version>.exe` and its `.sha256`, checks those draft files, and publishes the release only after they match. The release notes are the matching section of `CHANGELOG.md`, followed by the install instructions. The release stays a draft if that section is missing or the checksum does not match. You can also publish the version already in `VERSION` without making the tag yourself: **Actions → Windows installer → Run workflow**, and choose the `main` branch. Merging to `main` runs the tests and uploads the installer artifact. It does not publish a release. If that tag is already a published release, the workflow leaves it alone and the job fails.
 
 This cannot be cross-compiled from Linux. PyInstaller builds for the OS it runs on, and Inno Setup is a Windows program. Push the branch and let that workflow produce the `.exe`.
 
 `python main.py` still runs the worker without the window, for the original script install below.
 
 ## Recent changes
+
+Version 1.21.0 checks the installer checksum before an update. A missing or wrong `.sha256` stops the update, and the file is hashed again right before it starts. Downloads are taken only from GitHub over HTTPS. The installer is not code-signed. The checksum shows the download is intact, not who made it. Copies on 1.20.0 and earlier still have the old updater until they install 1.21.0. A worker that was running is started again if the update does not launch.
 
 Version 1.20.0 holds a Soulseek user who asks for a human check, or whose upload is refused or sits queued with no bytes. Their files are tried from another user. Rummagarr does not answer the message. Status shows who is held and what they wrote. Release, or the hold timer, searches their albums and tracks again. Settings → Behavior → Skip users who need a reply turns this off.
 
