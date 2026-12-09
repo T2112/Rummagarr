@@ -87,20 +87,23 @@ jobs:
           fi
           notes_file=$(mktemp)
           python3 scripts/release_notes.py --version "$version" > "$notes_file"
+          # Stay a draft until the uploaded bytes are checked. releases/latest
+          # ignores drafts, so Check for updates will not offer this build yet.
           if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --draft --notes-file "$notes_file"
             gh release upload "$tag" \
               "$asset" "${asset}.sha256" \
               --clobber
-            gh release edit "$tag" --notes-file "$notes_file"
           else
             gh release create "$tag" \
               "$asset" "${asset}.sha256" \
+              --draft \
               --title "Rummagarr ${version}" \
               --notes-file "$notes_file" \
               --target "${{ github.sha }}"
           fi
-          echo "Published Rummagarr-Setup on ${tag}"
-      - name: Check the published installer against its checksum
+          echo "Uploaded Rummagarr-Setup on draft ${tag}"
+      - name: Check the draft installer against its checksum
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -116,17 +119,27 @@ jobs:
             --dir "$work" \
             --clobber
           if [ ! -s "$work/$name" ] || [ ! -s "$work/${name}.sha256" ]; then
-            echo "Published release is missing ${name} or its checksum." >&2
+            echo "Draft release is missing ${name} or its checksum. It was not published." >&2
             exit 1
           fi
           actual=$(sha256sum "$work/$name" | awk '{print tolower($1)}')
           published=$(awk 'NR==1 {print tolower($1)}' "$work/${name}.sha256")
           local_digest=$(awk 'NR==1 {print tolower($1)}' "dist/${name}.sha256")
           if [ "$actual" != "$published" ] || [ "$actual" != "$local_digest" ]; then
-            echo "Published ${name} does not match its checksum." >&2
+            echo "Draft ${name} does not match its checksum. It was not published." >&2
             echo "downloaded ${actual}" >&2
             echo "published ${published}" >&2
             echo "local ${local_digest}" >&2
             exit 1
           fi
-          echo "Published ${name} matches ${actual}"
+          echo "Draft ${name} matches ${actual}"
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          version=$(tr -d '[:space:]' < VERSION)
+          tag="v${version}"
+          gh release edit "$tag" --draft=false
+          echo "Published Rummagarr-Setup on ${tag}"

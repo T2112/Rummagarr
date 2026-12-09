@@ -2956,6 +2956,7 @@ class DesktopApp(tk.Tk):
         self._update_busy = False
         self._update_manual = False
         self._shutting_down = False
+        self._worker_was_running = False
         self._update_prompt: UpdatePrompt | None = None
         self._download_progress: DownloadProgress | None = None
         self._syncing = False
@@ -6679,6 +6680,12 @@ class DesktopApp(tk.Tk):
     def _download_ready(self, verified: VerifiedDownload) -> None:
         if self._shutting_down:
             return
+        thread = self._thread
+        self._worker_was_running = bool(
+            self.worker.control.is_running()
+            or self.worker.control.is_paused()
+            or (thread is not None and thread.is_alive())
+        )
         progress = self._download_progress
         if progress is not None:
             try:
@@ -6694,14 +6701,32 @@ class DesktopApp(tk.Tk):
 
         threading.Thread(target=work, name="update-stop", daemon=True).start()
 
+    def _resume_worker_after_failed_update(self) -> str:
+        """Start the worker again after a launch that did not happen.
+
+        The update stops the worker before the installer is checked a second time.
+        If that check fails, or the installer cannot be started, the worker should
+        be running again. A thread that is still exiting cannot be started safely.
+        """
+        if not self._worker_was_running:
+            return ""
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            return " The worker is still stopping. Click Start when it has stopped."
+        self.on_start()
+        if self.worker.control.is_running():
+            return " The worker was started again."
+        return " The worker did not start again. Click Start."
+
     def _launch_update(self, verified: VerifiedDownload) -> None:
         try:
             recheck_installer(verified.path, verified.sha256)
         except UpdateError as exc:
             log.error("Update blocked before the installer was started: %s", exc)
             self._close_progress()
-            self.notice_var.set(str(exc))
-            messagebox.showerror("Rummagarr", str(exc), parent=self)
+            message = str(exc) + self._resume_worker_after_failed_update()
+            self.notice_var.set(message)
+            messagebox.showerror("Rummagarr", message, parent=self)
             return
         self._shutting_down = True
         try:
@@ -6710,7 +6735,9 @@ class DesktopApp(tk.Tk):
             log.exception("Could not start the installer")
             self._shutting_down = False
             self._close_progress()
-            messagebox.showerror("Rummagarr", f"Could not start the installer: {exc}", parent=self)
+            message = f"Could not start the installer: {exc}" + self._resume_worker_after_failed_update()
+            self.notice_var.set(message)
+            messagebox.showerror("Rummagarr", message, parent=self)
             return
         try:
             if self._thread is None or not self._thread.is_alive():

@@ -214,6 +214,129 @@ def test_changed_installer_is_not_launched_after_the_wait(desktop, monkeypatch, 
     assert not desktop._shutting_down
 
 
+def _stop_worker_thread(desktop) -> None:
+    desktop.worker.control.stop()
+    thread = desktop._thread
+    if thread is not None:
+        thread.join(timeout=2)
+
+
+def test_failed_recheck_starts_the_worker_again(desktop, monkeypatch, tmp_path):
+    import hashlib
+
+    from updater import VerifiedDownload
+
+    async def fake_run(*, autostart: bool = True):
+        while not desktop.worker.control.is_stopped():
+            await desktop.worker.control.gate(sleep=0.02)
+
+    desktop.worker.run_forever = fake_run
+    shown = []
+    monkeypatch.setattr(
+        "desktop_app.messagebox.showerror",
+        lambda title, message, **_kwargs: shown.append(message),
+    )
+    path = tmp_path / "setup.exe"
+    path.write_bytes(b"tampered")
+    desktop._worker_was_running = True
+    desktop.worker.control.stop()
+    try:
+        desktop._launch_update(VerifiedDownload(path, hashlib.sha256(b"original").hexdigest()))
+        assert desktop.worker.control.is_running()
+        assert desktop._thread is not None and desktop._thread.is_alive()
+        assert shown
+        assert "started again" in shown[0]
+        assert not desktop._shutting_down
+    finally:
+        _stop_worker_thread(desktop)
+
+
+def test_installer_start_error_starts_the_worker_again(desktop, monkeypatch, tmp_path):
+    import hashlib
+
+    from updater import VerifiedDownload
+
+    async def fake_run(*, autostart: bool = True):
+        while not desktop.worker.control.is_stopped():
+            await desktop.worker.control.gate(sleep=0.02)
+
+    desktop.worker.run_forever = fake_run
+    shown = []
+    monkeypatch.setattr("desktop_app.launch_installer", lambda _path: (_ for _ in ()).throw(OSError("denied")))
+    monkeypatch.setattr(
+        "desktop_app.messagebox.showerror",
+        lambda title, message, **_kwargs: shown.append(message),
+    )
+    body = b"original"
+    path = tmp_path / "setup.exe"
+    path.write_bytes(body)
+    desktop._worker_was_running = True
+    desktop.worker.control.stop()
+    try:
+        desktop._launch_update(VerifiedDownload(path, hashlib.sha256(body).hexdigest()))
+        assert desktop.worker.control.is_running()
+        assert shown
+        assert "Could not start the installer" in shown[0]
+        assert "started again" in shown[0]
+        assert not desktop._shutting_down
+    finally:
+        _stop_worker_thread(desktop)
+
+
+def test_failed_launch_leaves_a_stopped_worker_stopped(desktop, monkeypatch, tmp_path):
+    import hashlib
+
+    from updater import VerifiedDownload
+
+    shown = []
+    monkeypatch.setattr(
+        "desktop_app.messagebox.showerror",
+        lambda title, message, **_kwargs: shown.append(message),
+    )
+    path = tmp_path / "setup.exe"
+    path.write_bytes(b"tampered")
+    desktop._worker_was_running = False
+    desktop.worker.control.stop()
+    desktop._launch_update(VerifiedDownload(path, hashlib.sha256(b"original").hexdigest()))
+    assert desktop.worker.control.is_stopped()
+    assert desktop._thread is None or not desktop._thread.is_alive()
+    assert shown
+    assert "started again" not in shown[0]
+
+
+def test_failed_launch_asks_for_start_while_the_worker_is_still_stopping(desktop, monkeypatch, tmp_path):
+    import hashlib
+
+    from updater import VerifiedDownload
+
+    shown = []
+    monkeypatch.setattr(
+        "desktop_app.messagebox.showerror",
+        lambda title, message, **_kwargs: shown.append(message),
+    )
+    hold = threading.Event()
+
+    def linger() -> None:
+        hold.wait(2)
+
+    thread = threading.Thread(target=linger, daemon=True)
+    thread.start()
+    desktop._thread = thread
+    desktop._worker_was_running = True
+    desktop.worker.control.stop()
+    path = tmp_path / "setup.exe"
+    path.write_bytes(b"tampered")
+    try:
+        desktop._launch_update(VerifiedDownload(path, hashlib.sha256(b"original").hexdigest()))
+        assert desktop.worker.control.is_stopped()
+        assert thread.is_alive()
+        assert shown
+        assert "Click Start" in shown[0]
+    finally:
+        hold.set()
+        thread.join(timeout=2)
+
+
 def _buttons(widget):
     from tkinter import ttk
 

@@ -22,9 +22,10 @@ from process_launch import popen_hidden
 
 log = logging.getLogger("rummagarr.updater")
 
-# T2112/Rummagarr is the public repository. This URL returns the latest release
-# directly. If GitHub renames the repository, the client follows that redirect.
-# The previous name only redirects to this same repository, so it is not requested.
+# T2112/Rummagarr is the public repository. This URL returns the latest published
+# release directly. Drafts are not included. If GitHub renames the repository,
+# a redirect that stays on api.github.com is followed. The previous name only
+# redirects to this same repository, so it is not requested.
 LATEST_RELEASE_URL = "https://api.github.com/repos/T2112/Rummagarr/releases/latest"
 RELEASE_API_URLS = (LATEST_RELEASE_URL,)
 RELEASES_PAGE_URL = "https://github.com/T2112/Rummagarr/releases/latest"
@@ -334,15 +335,16 @@ def check_for_update(
 ) -> UpdateStatus:
     """GET the latest release. Network and API failures become ``status.error``.
 
-    The request uses T2112/Rummagarr. A redirect is followed. Any failure other
-    than a missing release stops, so a rate limit is not hidden behind a second name.
+    The request uses T2112/Rummagarr. A redirect is followed only when it stays
+    on api.github.com. Any failure other than a missing release stops, so a rate
+    limit is not hidden behind a second name.
     """
     if installed is None:
         installed = running_installed()
     urls = (url,) if url else RELEASE_API_URLS
     own_client = client is None
     if own_client:
-        client = httpx.Client(follow_redirects=True, headers=github_headers(), timeout=20.0)
+        client = httpx.Client(follow_redirects=False, headers=github_headers(), timeout=20.0)
     try:
         last = _error_status(current, "No GitHub release has been published yet.")
         for index, candidate in enumerate(urls):
@@ -365,6 +367,42 @@ def check_for_update(
             client.close()
 
 
+def _stays_on_api_github(url: str) -> bool:
+    try:
+        parsed = urlparse((url or "").strip())
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    if parsed.username or parsed.password:
+        return False
+    if parsed.port not in (None, 443):
+        return False
+    return (parsed.hostname or "").rstrip(".").lower() == "api.github.com"
+
+
+def _api_redirect_target(response: httpx.Response) -> str:
+    location = response.headers.get("location")
+    if not location:
+        raise UpdateError("GitHub redirected without a location.")
+    nxt = urljoin(str(response.url), location)
+    if not _stays_on_api_github(nxt):
+        raise UpdateError("The release check was redirected off api.github.com.")
+    return nxt
+
+
+def _get_release_response(client: httpx.Client, url: str) -> httpx.Response:
+    """GET release metadata. Redirects are followed only on api.github.com."""
+    current = url
+    for _hop in range(5):
+        response = client.get(current, follow_redirects=False, headers=github_headers(), timeout=20.0)
+        if response.status_code in _REDIRECT_STATUSES:
+            current = _api_redirect_target(response)
+            continue
+        return response
+    raise UpdateError("Too many redirects while checking for updates.")
+
+
 def _check_one_release(
     current: str,
     skipped: str | None,
@@ -375,7 +413,9 @@ def _check_one_release(
     url: str,
 ) -> UpdateStatus:
     try:
-        response = client.get(url, headers=github_headers(), timeout=20.0)
+        response = _get_release_response(client, url)
+    except UpdateError as exc:
+        return _error_status(current, str(exc))
     except httpx.HTTPError:
         return _error_status(current, "Could not reach GitHub to check for updates.")
     body = response.text

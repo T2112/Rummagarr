@@ -8,6 +8,7 @@ All notable changes to this project are documented here.
 
 - Help → Check for updates fails closed. The installer must match `Rummagarr-Setup-<version>.exe.sha256` from the same GitHub release. If that checksum is missing, cannot be fetched, cannot be parsed, or does not match the download, the update stops: the file is deleted, the installer is not started, and the app says the update was blocked because it could not be verified. The checksum checks that the file matches the release (integrity). It does not prove who published it (authenticity). The installer is not code-signed.
 - Installed copies of v1.20.0 and earlier still run the old updater, which skips verification when a checksum is missing. This protection starts with the first release that includes this code. Those installs need one manual download of that setup.
+- A release stays a draft until the uploaded installer matches its checksum. It is published only after that check. Help → Check for updates reads the latest published release, so a draft is not offered. If the installer could not be started, a worker that was running is started again.
 
 ### Changed
 

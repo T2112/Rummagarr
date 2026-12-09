@@ -246,7 +246,7 @@ def test_update_client_follows_a_renamed_repository_redirect(monkeypatch):
     real_client = httpx.Client
 
     def factory(*args, **kwargs):
-        assert kwargs.get("follow_redirects") is True
+        assert kwargs.get("follow_redirects") is False
         kwargs["transport"] = httpx.MockTransport(handler)
         return real_client(*args, **kwargs)
 
@@ -258,6 +258,26 @@ def test_update_client_follows_a_renamed_repository_redirect(monkeypatch):
     assert any("/T2112/Rummagarr/" in url for url in seen)
     assert not any("lidarr-soulseek" in url for url in seen)
     assert any(url.endswith("/repositories/1/releases/latest") for url in seen)
+
+
+def test_release_redirect_off_api_github_is_refused():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        if request.url.host == "api.github.com":
+            return httpx.Response(301, headers={"Location": "https://example.test/releases/latest"})
+        return httpx.Response(200, json=_payload("v9.9.9"))
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        status = check_for_update(
+            "1.4.0",
+            client=client,
+            url="https://api.github.com/repos/T2112/Rummagarr/releases/latest",
+        )
+    assert "api.github.com" in (status.error or "")
+    assert status.latest is None
+    assert not any("example.test" in url for url in seen)
 
 
 def test_check_reports_rate_limit_and_network_errors():
@@ -488,8 +508,9 @@ def test_release_workflow_publishes_a_checksum_for_every_installer():
     assert "Refusing to publish" in workflow
     assert "gh release download" in workflow
     assert "does not match its checksum" in workflow
-    publish = workflow.split("echo \"Published Rummagarr-Setup on ${tag}\"", 1)[0]
-    assert "gh release download" not in publish
+    assert "--draft" in workflow
+    assert "--draft=false" in workflow
+    assert workflow.index("gh release download") < workflow.index("--draft=false")
 
 
 def test_checksum_accepts_crlf_uppercase_and_extra_lines(tmp_path):
