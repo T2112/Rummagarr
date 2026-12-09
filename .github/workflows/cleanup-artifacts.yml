@@ -1,0 +1,198 @@
+name: Cleanup artifacts
+
+on:
+  workflow_dispatch:
+    inputs:
+      days:
+        description: Delete workflow-run artifacts older than this many days
+        required: false
+        default: "7"
+        type: string
+  schedule:
+    # Monday 06:15 UTC. The schedule has no inputs, so the job uses 7 days.
+    - cron: "15 6 * * 1"
+
+# actions: write is the whole token. Listing and deleting workflow artifacts
+# needs it. Releases, tags, caches, workflow runs, logs, and contents stay none.
+permissions:
+  actions: write
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete workflow artifacts older than the cutoff
+        uses: actions/github-script@v9
+        env:
+          DAYS: ${{ github.event.inputs.days || '7' }}
+        with:
+          retries: 3
+          script: |
+            const raw = process.env.DAYS || "";
+            if (!/^\d+$/.test(raw)) {
+              core.setFailed(`days must be a positive integer, got: ${raw}`);
+              return;
+            }
+            const days = Number(raw);
+            if (!Number.isSafeInteger(days) || days < 1) {
+              core.setFailed(`days must be a positive integer, got: ${raw}`);
+              return;
+            }
+
+            const cutoff = Date.now() - days * 24 * 60 * 60 * 1000;
+            const { owner, repo } = context.repo;
+            core.info(
+              `Listing workflow artifacts in ${owner}/${repo}. ` +
+                `Deleting those created before ${new Date(cutoff).toISOString()} (${days} days). ` +
+                `This step calls listArtifactsForRepo and deleteArtifact only.`
+            );
+
+            function linkHasNext(headers) {
+              const link = String((headers && (headers.link || headers.Link)) || "");
+              return /rel="?next"?/.test(link);
+            }
+
+            const artifacts = [];
+            let reportedTotal = null;
+            for (let page = 1; page <= 500; page++) {
+              const response = await github.rest.actions.listArtifactsForRepo({
+                owner,
+                repo,
+                per_page: 100,
+                page,
+              });
+              if (page === 1 && Number.isInteger(response.data.total_count)) {
+                reportedTotal = response.data.total_count;
+              }
+              const batch = response.data.artifacts;
+              if (!Array.isArray(batch)) {
+                core.setFailed(`Artifact list page ${page} did not return an artifacts array.`);
+                return;
+              }
+              artifacts.push(...batch);
+              core.info(`Page ${page}: ${batch.length} artifacts`);
+              const more = linkHasNext(response.headers);
+              if (batch.length === 0 || (!more && batch.length < 100)) {
+                break;
+              }
+              if (page === 500) {
+                core.setFailed("Stopped after 500 pages of workflow artifacts without reaching the end.");
+                return;
+              }
+            }
+
+            if (reportedTotal !== null && reportedTotal !== artifacts.length) {
+              core.warning(
+                `The API reported total_count=${reportedTotal} but pagination returned ${artifacts.length} artifacts. ` +
+                  "Deleting from the pages that were read."
+              );
+            }
+
+            const seen = new Set();
+            const unique = [];
+            for (const artifact of artifacts) {
+              if (!Number.isInteger(artifact.id)) {
+                core.warning("Skipping an artifact row with no numeric id.");
+                continue;
+              }
+              if (seen.has(artifact.id)) {
+                core.warning(`Duplicate artifact id=${artifact.id} while paging. Skipping the duplicate.`);
+                continue;
+              }
+              seen.add(artifact.id);
+              unique.push(artifact);
+            }
+
+            function oneLine(value) {
+              return String(value).replace(/[\r\n\t]/g, " ");
+            }
+
+            function isRateLimit(error) {
+              if (error.status === 429) return true;
+              if (error.status !== 403) return false;
+              const headers = (error.response && error.response.headers) || {};
+              const remaining = headers["x-ratelimit-remaining"];
+              if (remaining === "0" || remaining === 0) return true;
+              if (headers["retry-after"] || headers["Retry-After"]) return true;
+              return /rate limit/i.test(String(error.message || ""));
+            }
+
+            function retryDelayMs(error, attempt) {
+              const headers = (error.response && error.response.headers) || {};
+              const retryAfter = Number(headers["retry-after"] || headers["Retry-After"]);
+              if (Number.isFinite(retryAfter) && retryAfter > 0) {
+                return Math.min(retryAfter * 1000, 15 * 60 * 1000);
+              }
+              const reset = Number(headers["x-ratelimit-reset"]);
+              if (Number.isFinite(reset) && reset > 0) {
+                const untilReset = reset * 1000 - Date.now() + 1000;
+                if (untilReset > 0) return Math.min(untilReset, 15 * 60 * 1000);
+              }
+              return Math.min(attempt * 5000, 15 * 60 * 1000);
+            }
+
+            // 403 is on the client's do-not-retry list, including a rate-limit 403.
+            // A full quota cleanup can hit that, so wait and try the same delete again.
+            async function deleteOne(artifact) {
+              const maxAttempts = 4;
+              for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+                try {
+                  await github.rest.actions.deleteArtifact({
+                    owner,
+                    repo,
+                    artifact_id: artifact.id,
+                  });
+                  return "deleted";
+                } catch (error) {
+                  if (error.status === 404) return "missing";
+                  if (!isRateLimit(error) || attempt === maxAttempts) throw error;
+                  const waitMs = retryDelayMs(error, attempt);
+                  core.warning(
+                    `Rate limited deleting id=${artifact.id} (attempt ${attempt} of ${maxAttempts}). Waiting ${waitMs}ms.`
+                  );
+                  await new Promise((resolve) => setTimeout(resolve, waitMs));
+                }
+              }
+              throw new Error(`Failed to delete artifact id=${artifact.id}`);
+            }
+
+            let deleted = 0;
+            let deletedBytes = 0;
+            let kept = 0;
+            let alreadyGone = 0;
+            let skipped = 0;
+
+            for (const artifact of unique) {
+              const created = Date.parse(artifact.created_at);
+              if (Number.isNaN(created)) {
+                skipped += 1;
+                core.warning(
+                  `Skipping id=${artifact.id} name=${oneLine(artifact.name)}: created_at is unreadable (${oneLine(artifact.created_at)}).`
+                );
+                continue;
+              }
+              if (created >= cutoff) {
+                kept += 1;
+                continue;
+              }
+
+              const size = Number(artifact.size_in_bytes);
+              const sizeBytes = Number.isFinite(size) && size >= 0 ? size : 0;
+              const result = await deleteOne(artifact);
+              if (result === "missing") {
+                alreadyGone += 1;
+                core.info(
+                  `Already gone name=${oneLine(artifact.name)} id=${artifact.id} size=${sizeBytes} created_at=${artifact.created_at}`
+                );
+                continue;
+              }
+              deleted += 1;
+              deletedBytes += sizeBytes;
+              core.info(
+                `Deleted name=${oneLine(artifact.name)} id=${artifact.id} size=${sizeBytes} created_at=${artifact.created_at}`
+              );
+            }
+
+            core.info(
+              `Total deleted=${deleted} size_bytes=${deletedBytes} scanned=${unique.length} kept=${kept} already_gone=${alreadyGone} skipped=${skipped}`
+            );

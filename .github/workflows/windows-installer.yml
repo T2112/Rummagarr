@@ -37,6 +37,12 @@ jobs:
           name: Rummagarr-Setup
           path: dist/Rummagarr-Setup-*.exe
           if-no-files-found: error
+          # The release job copies this installer onto the GitHub Release in
+          # the same run. The published file is that release asset. This
+          # workflow artifact expires after 7 days, the same window the
+          # cleanup workflow uses. Pull-request builds are the copies that
+          # filled artifact storage.
+          retention-days: 7
 
   # contents: write is only on this job. Pull requests and ordinary pushes
   # to main still upload the artifact above and do not publish a release.

@@ -74,7 +74,8 @@ That checksum comes from the same GitHub release as the installer. It shows the 
 - Config, the database, and `rummagarr.log` stay in `%LOCALAPPDATA%\Rummagarr`. A config that already names `lidarr-soulseek.log` keeps that file.
 - Bridge mode (`lidarr_bridge.py`) serves Torznab and a qBittorrent 2.11.2-compatible API on this PC.
 - The installed app updates itself from GitHub Releases on T2112/Rummagarr. The client follows a redirect if GitHub moves the repository. The installer runs only after its SHA-256 matches the checksum on that release.
-- Pull requests and pushes to `main` run the tests and upload `Rummagarr-Setup-<version>.exe` as a workflow artifact. A `v<version>` tag creates a draft release, uploads that installer and `Rummagarr-Setup-<version>.exe.sha256`, downloads those draft assets, and publishes the release only after they match. If that tag is already published, the workflow leaves the live release alone and fails. Check for updates reads the latest published release, which does not include drafts.
+- Pull requests and pushes to `main` run the tests and upload `Rummagarr-Setup-<version>.exe` as a workflow artifact. That artifact expires after 7 days. A `v<version>` tag creates a draft release, uploads that installer and `Rummagarr-Setup-<version>.exe.sha256`, downloads those draft assets, and publishes the release only after they match. If that tag is already published, the workflow leaves the live release alone and fails. Check for updates reads the latest published release, which does not include drafts.
+- Cleanup artifacts (`.github/workflows/cleanup-artifacts.yml`) deletes workflow artifacts older than 7 days. A GitHub Release is a separate object, and that cleanup leaves it in place.
 
 ## Changelog and issues
 
@@ -132,7 +133,7 @@ That installs the Python dependencies and PyInstaller, freezes `desktop_app.py`,
 dist\Rummagarr-Setup-1.11.0.exe
 ```
 
-The same steps run in GitHub Actions (`.github/workflows/windows-installer.yml`) on `windows-latest`. Pull requests and pushes to `main` upload the installer as a workflow artifact.
+The same steps run in GitHub Actions (`.github/workflows/windows-installer.yml`) on `windows-latest`. Pull requests and pushes to `main` upload the installer as a workflow artifact. That artifact is kept for 7 days. Cleanup artifacts (`.github/workflows/cleanup-artifacts.yml`) runs every Monday at 06:15 UTC and deletes workflow artifacts older than 7 days. **Actions → Cleanup artifacts → Run workflow** starts it sooner. The `days` input defaults to 7. The job deletes workflow artifacts only. Releases, tags, caches, workflow runs, and logs stay in place.
 
 To publish a public download, push a tag `v<version>` that matches the `VERSION` file (for example `v1.21.0`). That run of `.github/workflows/windows-installer.yml` (Actions name: Windows installer) creates a draft GitHub Release, attaches `Rummagarr-Setup-<version>.exe` and its `.sha256`, checks those draft files, and publishes the release only after they match. The release notes are the matching section of `CHANGELOG.md`, followed by the install instructions. The release stays a draft if that section is missing or the checksum does not match. You can also publish the version already in `VERSION` without making the tag yourself: **Actions → Windows installer → Run workflow**, and choose the `main` branch. Merging to `main` runs the tests and uploads the installer artifact. It does not publish a release. If that tag is already a published release, the workflow leaves it alone and the job fails.
 
