@@ -68,6 +68,7 @@ from updater import (
     VerifiedDownload,
     check_for_update,
     download_verified,
+    log_update_decision,
     launch_installer,
     load_skipped_update,
     prompt_kind,
@@ -2372,8 +2373,8 @@ class UpdatePrompt(tk.Toplevel):
         ttk.Label(frame, text=f"Version {status.latest} is available", style="Title.TLabel").pack(anchor="w")
         if status.can_install:
             detail = (
-                f"You are on {status.current}. Update now downloads the installer, stops the worker, "
-                "and opens the new version when the upgrade finishes."
+                f"You are on {status.current}. Update now downloads the installer, stops active downloads, "
+                "closes this window, and opens the new version when the upgrade finishes."
             )
         else:
             detail = (
@@ -6551,6 +6552,7 @@ class DesktopApp(tk.Tk):
             except Exception as exc:
                 log.exception("Update check failed")
                 status = UpdateStatus(current=app_version(), error=f"Could not check for updates: {exc}")
+                log_update_decision(status)
             self._post(lambda: self._update_check_finished(status, self._update_manual))
 
         threading.Thread(target=work, name="update-check", daemon=True).start()
@@ -6563,8 +6565,6 @@ class DesktopApp(tk.Tk):
         if kind == "quiet":
             if status.error and not self.notice_var.get():
                 self.notice_var.set(status.error)
-            elif status.error:
-                log.info("Update check: %s", status.error)
             return
         if kind == "current":
             self.notice_var.set("")
@@ -6689,14 +6689,28 @@ class DesktopApp(tk.Tk):
         progress = self._download_progress
         if progress is not None:
             try:
-                progress.label_var.set("Stopping the worker so the installer can replace the app…")
+                progress.label_var.set("Stopping downloads so the installer can replace the app…")
             except tk.TclError:
                 pass
 
         def work() -> None:
+            try:
+                self.worker.stop_downloads_for_update(timeout=15)
+            except Exception as exc:
+                log.info(
+                    "Active downloads did not all stop before the update (%s). Incomplete files are left so they can resume.",
+                    type(exc).__name__,
+                )
             stopped = wait_for_worker_stop(self.worker.control, self._thread, timeout=25)
             if not stopped:
                 log.warning("Worker was still stopping; the installer will close the app")
+            try:
+                self.worker.settle_update_downloads()
+            except Exception as exc:
+                log.info(
+                    "Incomplete downloads were left so they can resume (%s).",
+                    type(exc).__name__,
+                )
             self._post(lambda verified=verified: self._launch_update(verified))
 
         threading.Thread(target=work, name="update-stop", daemon=True).start()

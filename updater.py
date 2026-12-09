@@ -324,6 +324,18 @@ def _error_status(current: str, message: str) -> UpdateStatus:
     return UpdateStatus(current=shown, error=message)
 
 
+def log_update_decision(status: UpdateStatus) -> None:
+    """Log the current version, the latest version found, and the decision."""
+    latest = status.latest or "none"
+    if status.error:
+        decision = f"check failed: {status.error}"
+    elif status.newer:
+        decision = "update available"
+    else:
+        decision = "up to date"
+    log.info("Update check: current %s, latest %s, %s", status.current, latest, decision)
+
+
 def check_for_update(
     current: str,
     skipped: str | None = None,
@@ -360,7 +372,9 @@ def check_for_update(
             missing = bool(status.error) and status.error.startswith("No GitHub release")
             if missing and index < len(urls) - 1:
                 continue
+            log_update_decision(status)
             return status
+        log_update_decision(last)
         return last
     finally:
         if own_client:
@@ -633,7 +647,13 @@ def _published_checksum(client: httpx.Client, status: UpdateStatus) -> str:
 
 
 def installer_launch_args(path: Path) -> list[str]:
-    """Silent per-user upgrade. Inno Setup closes this app and starts the new one."""
+    """Silent per-user upgrade.
+
+    ``/CLOSEAPPLICATIONS`` and ``/FORCECLOSEAPPLICATIONS`` tell Inno Setup to
+    close Rummagarr instead of cancelling when the program is still open.
+    ``/NORESTARTAPPLICATIONS`` keeps Inno from starting a second copy. The
+    installer's silent [Run] entry starts the new version once.
+    """
     return [
         str(path),
         "/VERYSILENT",
@@ -641,7 +661,51 @@ def installer_launch_args(path: Path) -> list[str]:
         "/NORESTART",
         "/SP-",
         "/CLOSEAPPLICATIONS",
+        "/FORCECLOSEAPPLICATIONS",
+        "/NORESTARTAPPLICATIONS",
     ]
+
+
+def _powershell_quote(value: str) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def installer_after_exit_script(pid: int, args: list[str], *, wait_seconds: int = 60) -> str:
+    """PowerShell that waits until ``pid`` exits, then starts the installer.
+
+    This process holds LidarrSoulseekMutex until it exits. A silent Inno Setup
+    answers "Rummagarr is currently running" with Cancel, so the installer is
+    started after the process is gone. If that wait runs out, the script starts
+    the installer anyway and CloseApplications=force closes whatever is left.
+    """
+    if not args:
+        raise ValueError("Installer command is empty.")
+    exe, *rest = args
+    quoted = ", ".join(_powershell_quote(part) for part in rest)
+    return (
+        f"$id = {int(pid)}\n"
+        f"$deadline = (Get-Date).AddSeconds({int(wait_seconds)})\n"
+        "while ((Get-Process -Id $id -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) {\n"
+        "    Start-Sleep -Milliseconds 200\n"
+        "}\n"
+        f"Start-Process -FilePath {_powershell_quote(exe)} -ArgumentList @({quoted})\n"
+    )
+
+
+def _spawn_detached(args: list[str]) -> None:
+    kwargs: dict = {
+        "close_fds": True,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        # DETACHED_PROCESS alone still lets Windows Terminal open a window.
+        # popen_hidden adds CREATE_NO_WINDOW and SW_HIDE on top of these flags.
+        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0)
+        kwargs["creationflags"] = flags | breakaway
+    popen_hidden(args, **kwargs)
 
 
 def recheck_installer(path: Path, expected_sha256: str) -> None:
@@ -661,19 +725,32 @@ def recheck_installer(path: Path, expected_sha256: str) -> None:
 
 
 def launch_installer(path: Path) -> None:
-    kwargs: dict = {
-        "close_fds": True,
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
-    }
+    """Start the verified installer. On Windows, start it after this process exits.
+
+    The SHA-256 check has already passed. This function does not hash the file
+    again and does not skip that check. The caller re-checks immediately before
+    this runs.
+    """
+    args = installer_launch_args(path)
     if os.name == "nt":
-        # DETACHED_PROCESS alone still lets Windows Terminal open a window.
-        # popen_hidden adds CREATE_NO_WINDOW and SW_HIDE on top of these flags.
-        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-        breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0)
-        kwargs["creationflags"] = flags | breakaway
-    popen_hidden(installer_launch_args(path), **kwargs)
+        script_path = path.with_name("rummagarr-update-launch.ps1")
+        script_path.write_text(installer_after_exit_script(os.getpid(), args), encoding="utf-8")
+        log.info("Installer will start after this process exits: %s", path)
+        command = [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(script_path),
+        ]
+    else:
+        log.info("Starting installer: %s", path)
+        command = args
+    _spawn_detached(command)
 
 
 def remember_skipped_update(store, version: str) -> None:

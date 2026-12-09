@@ -12,6 +12,22 @@ All notable changes to this project are documented here.
 - The installer id and the program mutex are unchanged, so this setup replaces the existing install instead of sitting beside it, and a running copy still closes for the upgrade.
 - Releases keep publishing `Rummagarr-Setup-<version>.exe` only. An installed 1.10.0 through 1.12.x looks for that file first, so it can update. A 1.9.4 or earlier install looks only for `LidarrSoulseek-Setup-<version>.exe`, which 1.19.0 stopped publishing. That install needs one manual download of the current setup.
 
+## [1.21.1] — 2026-12-09
+
+### Fixed
+
+- A silent upgrade while Rummagarr is open no longer stops with exit code 1. Inno Setup's "Setup has detected that Rummagarr is currently running" box is answered with Cancel when `/SUPPRESSMSGBOXES` is set, and that cancel was the exit. Update now stops active downloads first. A transfer aioslsk will not abort is treated as stopped, so the log does not say `Could not abort <file>`. Partial files follow Clean up failed downloads: they are deleted on purpose when that option is on, and left in Incomplete so the next run can resume them when it is off. A file that is still open is left to resume. The app then exits. On Windows a helper starts the installer only after this process is gone, so the single-instance mutex is released first. The installer also sets `CloseApplications=force` and the updater passes `/CLOSEAPPLICATIONS` and `/FORCECLOSEAPPLICATIONS`. A silent install skips the mutex check that defaults to Cancel and closes the open program instead. The silent [Run] entry starts the new version once. `RestartApplications` stays off so that start is not done twice.
+- The firewall task no longer shows a message box during `/SILENT` or `/VERYSILENT`. That box is drawn by the installer's own script, so `/SUPPRESSMSGBOXES` does not hide it. When the task is selected, a silent install updates an existing Windows Firewall rule in place if it is allowed to, and leaves the rule unchanged if it is not. The install continues either way. The script updates with `set rule` and adds the rule only when it is missing. It does not delete a rule first. An interactive install still asks, then shows the Windows approval prompt. `/MERGETASKS=firewall` selects the task. `/MERGETASKS=!firewall` skips it. The task is still off until someone chooses it, and a previous choice is remembered.
+- Help → Check for updates logs the current version, the latest version it found, and the decision. The decision is `up to date`, `update available`, or `check failed` with the reason. A check that cannot reach GitHub logs `latest none` and the reason.
+
+### Security
+
+- The SHA-256 check is unchanged. The installer still has to match `Rummagarr-Setup-<version>.exe.sha256` from the same GitHub release. A missing, unreadable, or different checksum still deletes the download and does not start the installer. The file is hashed again immediately before the helper is written. Downloads stay on HTTPS from github.com, objects.githubusercontent.com, or release-assets.githubusercontent.com.
+
+### Changed
+
+- The installer id is still `{7C3E9A2B-5F14-4D8E-9A6C-2B1F0E4D8A77}` and `UsePreviousAppDir` is on, so an existing install stays in its folder. Copies that live in `%LOCALAPPDATA%\Programs\Lidarr Soulseek` stay there. The interactive mutex name is still `LidarrSoulseekMutex`.
+
 ## [1.21.0] — 2026-12-09
 
 ### Security

@@ -191,6 +191,36 @@ def test_unverified_update_shows_the_blocked_error_and_does_not_launch(desktop, 
     assert not desktop._shutting_down
 
 
+def test_update_stops_downloads_and_exits_before_the_installer(desktop, monkeypatch, tmp_path):
+    import hashlib
+
+    from updater import VerifiedDownload
+
+    order = []
+    monkeypatch.setattr(desktop.worker, "stop_downloads_for_update", lambda timeout=15: order.append("stop"))
+    monkeypatch.setattr(desktop.worker, "settle_update_downloads", lambda: order.append("settle"))
+    monkeypatch.setattr(desktop.worker, "close", lambda: order.append("close"))
+    monkeypatch.setattr(desktop, "destroy", lambda: order.append("exit"))
+    monkeypatch.setattr("desktop_app.launch_installer", lambda path: order.append(("launch", path)))
+
+    class _InlineThread:
+        def __init__(self, target, name=None, daemon=None):
+            self._target = target
+
+        def start(self):
+            self._target()
+
+    monkeypatch.setattr("desktop_app.threading.Thread", _InlineThread)
+    body = b"checked-installer"
+    path = tmp_path / "Rummagarr-Setup-1.21.1.exe"
+    path.write_bytes(body)
+    desktop._download_ready(VerifiedDownload(path, hashlib.sha256(body).hexdigest()))
+    desktop.update()
+    assert order[:4] == ["stop", "settle", ("launch", path), "close"]
+    assert order[-1] == "exit"
+    assert desktop._shutting_down
+
+
 def test_changed_installer_is_not_launched_after_the_wait(desktop, monkeypatch, tmp_path):
     import hashlib
 

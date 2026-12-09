@@ -7,7 +7,7 @@ Rummagarr is a Windows desktop app that fills Lidarr's missing albums and tracks
 [![License: personal use](https://img.shields.io/badge/license-personal%20use-blue)](LICENSE.txt)
 [![CI](https://img.shields.io/github/actions/workflow/status/T2112/Rummagarr/windows-installer.yml?branch=main&label=CI)](https://github.com/T2112/Rummagarr/actions/workflows/windows-installer.yml)
 
-**Version 1.21.0.** The public repository is [T2112/Rummagarr](https://github.com/T2112/Rummagarr).
+**Version 1.21.1.** The public repository is [T2112/Rummagarr](https://github.com/T2112/Rummagarr).
 
 **Names.** Rummagarr is the product. This repository was formerly T2112/lidarr-soulseek (old URLs redirect). The sister project Shellmason lives at [T2112/Shellmason](https://github.com/T2112/Shellmason) (formerly ps-gui-builder).
 
@@ -41,7 +41,7 @@ A demo GIF of Status, then Wanted, then Search is not in this repository yet.
 
 ## Download and install
 
-Download `Rummagarr-Setup-<version>.exe` from the [latest release](https://github.com/T2112/Rummagarr/releases/latest). No GitHub account is required. The installer adds a Start Menu shortcut and a desktop shortcut, both named Rummagarr. An older install is upgraded in place.
+Download `Rummagarr-Setup-<version>.exe` from the [latest release](https://github.com/T2112/Rummagarr/releases/latest). No GitHub account is required. The installer adds a Start Menu shortcut and a desktop shortcut, both named Rummagarr. An older install is upgraded in place. An install that already lives in `%LOCALAPPDATA%\Programs\Lidarr Soulseek` stays in that folder. The installer id is unchanged, and `UsePreviousAppDir` keeps the existing program folder.
 
 ### Windows SmartScreen
 
@@ -57,7 +57,32 @@ Unblock-File .\Rummagarr-Setup-<version>.exe
 
 Help → Check for updates installs a newer release only after the download matches the SHA-256 file on that same GitHub release (`Rummagarr-Setup-<version>.exe.sha256`). The update fails closed. If the checksum is missing, cannot be fetched, cannot be parsed, or does not match, Rummagarr stops. It does not install the file or start it. It deletes the download and shows an error that the update was blocked because it could not be verified, with a link to the [releases page](https://github.com/T2112/Rummagarr/releases/latest) for a manual download.
 
-That checksum comes from the same GitHub release as the installer. It shows the download is intact. It does not show who made the installer. The installer is not code-signed. Copies on 1.20.0 and earlier still run the old updater. The checksum check starts working only after they install 1.21.0.
+That checksum comes from the same GitHub release as the installer. It shows the download is intact. It does not show who made the installer. The installer is not code-signed. Copies on 1.20.0 and earlier still run the old updater. The checksum check starts working only after they install 1.21.0. Version 1.21.1 does not change that check.
+
+### Silent install
+
+The in-app updater runs the installer with:
+
+```text
+Rummagarr-Setup-<version>.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /NORESTARTAPPLICATIONS
+```
+
+| Switch | What it does |
+|---|---|
+| `/SILENT` | Hides the wizard and shows the progress window. |
+| `/VERYSILENT` | Hides the wizard and the progress window. The updater uses this. |
+| `/SUPPRESSMSGBOXES` | Answers Inno Setup's own questions with the default. It does not hide a message box drawn by the installer's script. |
+| `/NORESTART` | Does not reboot the PC. |
+| `/SP-` | Skips the "This will install Rummagarr" prompt. |
+| `/CLOSEAPPLICATIONS` | Closes programs that have files the installer needs to replace. |
+| `/FORCECLOSEAPPLICATIONS` | Closes those programs without asking, including during a silent install. |
+| `/NORESTARTAPPLICATIONS` | Does not start a second copy of the program Inno just closed. The installer's silent run entry starts Rummagarr once. |
+| `/MERGETASKS=firewall` | Selects the firewall task for this run. |
+| `/MERGETASKS=!firewall` | Skips the firewall task for this run. |
+
+A silent install while Rummagarr is open does not cancel. `/SUPPRESSMSGBOXES` would answer "Setup has detected that Rummagarr is currently running" with Cancel, and Setup would exit with code 1. A silent install skips that check. `CloseApplications=force` closes the open program instead. Update now stops active downloads, exits the app, and starts the installer after this process is gone. The new version is started by the installer.
+
+The firewall task is off until it is chosen. A previous choice is remembered on the next upgrade. Under `/SILENT` or `/VERYSILENT` the task does not show a message box. If it runs, an existing Windows Firewall rule is updated when this process is allowed to change the firewall, and left as it is when it is not. The install continues either way. An interactive install still asks before the Windows approval prompt. `/MERGETASKS=!firewall` is only needed when that task should be skipped on purpose.
 
 ## Tech stack
 
@@ -142,6 +167,8 @@ This cannot be cross-compiled from Linux. PyInstaller builds for the OS it runs 
 
 ## Recent changes
 
+Version 1.21.1 fixes a silent upgrade that exited with code 1 while Rummagarr was open. Update now stops active downloads, leaves or deletes partial files on purpose, and exits before the installer starts. The installer closes an open copy instead of cancelling. The firewall task does not show a message box during a silent install. An existing firewall rule is updated or left as it is. Check for updates logs the current version, the latest version, and whether the app is up to date, an update is available, or the check failed. The SHA-256 check is unchanged. An existing install stays in `%LOCALAPPDATA%\Programs\Lidarr Soulseek`.
+
 Version 1.21.0 checks the installer checksum before an update. A missing or wrong `.sha256` stops the update, and the file is hashed again right before it starts. Downloads are taken only from GitHub over HTTPS. The installer is not code-signed. The checksum shows the download is intact, not who made it. Copies on 1.20.0 and earlier still have the old updater until they install 1.21.0. A worker that was running is started again if the update does not launch.
 
 Version 1.20.0 holds a Soulseek user who asks for a human check, or whose upload is refused or sits queued with no bytes. Their files are tried from another user. Rummagarr does not answer the message. Status shows who is held and what they wrote. Release, or the hold timer, searches their albums and tracks again. Settings → Behavior → Skip users who need a reply turns this off.
@@ -206,7 +233,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 .\open-firewall.ps1
 ```
 
-The script opens Soulseek TCP `2234` and `2235`, and the Lidarr bridge port (`8788` unless `[bridge]` in config says otherwise). It still runs when `config.toml` is missing. The installed app keeps that file in `%LOCALAPPDATA%\Rummagarr`, and the script reads it there. The installer can add the same rules at the end of setup. Settings → Bridge → Allow in Windows Firewall opens the bridge port from the app. Lidarr on another machine needs this PC's Tailscale address, not `127.0.0.1`.
+The script opens Soulseek TCP `2234` and `2235`, and the Lidarr bridge port (`8788` unless `[bridge]` in config says otherwise). It still runs when `config.toml` is missing. The installed app keeps that file in `%LOCALAPPDATA%\Rummagarr`, and the script reads it there. The installer can add the same rules at the end of setup. A silent install does not show a message box for that task. An existing rule is updated when Windows allows it, and left unchanged when it does not. Settings → Bridge → Allow in Windows Firewall opens the bridge port from the app. Lidarr on another machine needs this PC's Tailscale address, not `127.0.0.1`.
 
 Forward TCP `2234` and `2235` on the router to this PC. Tailscale does not need those router forwards for the bridge.
 

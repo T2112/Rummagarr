@@ -584,6 +584,80 @@ def cleanup_transfer_files(transfers, download_root: Path) -> int:
     return removed
 
 
+_FINISHED_DOWNLOAD = frozenset({"COMPLETE", "FAILED", "ABORTED"})
+
+
+async def stop_download(client, transfer, *, for_update: bool = False) -> None:
+    """Stop one download. A transfer that is already finished counts as stopped.
+
+    aioslsk raises InvalidStateError when the transfer is not in a state it can
+    abort. That is a stop. The library's own log line for that error is left
+    alone. An update shutdown does not log ``Could not abort <file>``.
+    """
+    if client is None or state_name(transfer) in _FINISHED_DOWNLOAD:
+        return
+    filename = transfer_filename(transfer)
+    try:
+        await abort_transfer(client, transfer)
+    except Exception as exc:
+        if type(exc).__name__ == "InvalidStateError":
+            log.info("Stopped %s", filename)
+            return
+        if for_update:
+            log.info("Stopped %s before the update (%s)", filename, type(exc).__name__)
+            return
+        log.exception("Could not abort %s", filename)
+        return
+    log.info("Stopped %s", filename)
+
+
+def settle_incomplete_downloads(transfers, download_root: Path, *, clean: bool) -> tuple[int, int]:
+    """After a deliberate stop, delete partial files or leave them to resume.
+
+    ``clean`` follows Clean up failed downloads. A file that is still open is
+    left in place so the next run can resume it. Completed files are kept.
+    Returns ``(removed, left)``.
+    """
+    root = Path(download_root)
+    removed = 0
+    left = 0
+    seen: set[Path] = set()
+    for transfer in transfers:
+        if state_name(transfer) == "COMPLETE":
+            continue
+        path = transfer_local_path(transfer)
+        if path is None:
+            continue
+        try:
+            marker = path.resolve()
+        except OSError:
+            marker = path
+        if marker in seen:
+            continue
+        seen.add(marker)
+        if not clean:
+            left += 1
+            log.info("Left incomplete file %s so the download can resume", path)
+            continue
+        try:
+            if not path.is_file():
+                continue
+            path.unlink()
+            removed += 1
+            log.info("Cleaned incomplete file %s", path)
+            prune_empty_dirs(path.parent, root)
+        except OSError:
+            left += 1
+            log.info("Left incomplete file %s so the download can resume", path)
+    if removed or left:
+        log.info(
+            "Incomplete downloads before the update: %s cleaned, %s left to resume",
+            removed,
+            left,
+        )
+    return removed, left
+
+
 def sweep_incomplete(download_root: Path, max_age_hours: float, keep: set[Path] | None = None) -> int:
     if max_age_hours <= 0 or not download_root.exists():
         return 0
@@ -694,6 +768,8 @@ class Worker:
         self.cancel_requested = False
         self._ui = None
         self.control = WorkerControl()
+        self._update_stop = False
+        self._update_transfers: list = []
         self.catalog = WantedCatalog()
         self.current_key: str | None = None
         self._active_keys: set[str] = set()
@@ -1765,16 +1841,78 @@ class Worker:
             status,
         )
 
+    def _remember_update_transfers(self, transfers) -> None:
+        seen = {id(item) for item in self._update_transfers}
+        for transfer in transfers or []:
+            marker = id(transfer)
+            if marker in seen:
+                continue
+            self._update_transfers.append(transfer)
+            seen.add(marker)
+
+    async def _stop_download(self, transfer) -> None:
+        await stop_download(self.client, transfer, for_update=self._update_stop)
+        if self._update_stop:
+            self._remember_update_transfers([transfer])
+
+    async def _stop_open_downloads(self) -> None:
+        seen: set[int] = set()
+        for transfer in list(self.active_transfers) + list(self.manual_transfers):
+            marker = id(transfer)
+            if marker in seen:
+                continue
+            seen.add(marker)
+            await self._stop_download(transfer)
+
+    def stop_downloads_for_update(self, timeout: float = 15.0) -> None:
+        """Stop active downloads, then let the worker thread exit.
+
+        The flag is set before the transfers are stopped so a download that
+        ends here is not treated as a failed grab and is not blocklisted.
+        Partial files are settled after the Soulseek client has closed.
+        """
+        self._update_stop = True
+        self.control.stop()
+        log.info("Stopping active downloads before the update")
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            self._remember_update_transfers(list(self.active_transfers) + list(self.manual_transfers))
+            return
+        future = asyncio.run_coroutine_threadsafe(self._stop_open_downloads(), loop)
+        try:
+            future.result(timeout=timeout)
+        except Exception as exc:
+            log.info(
+                "Active downloads did not all stop before the update (%s). Incomplete files are left so they can resume.",
+                type(exc).__name__,
+            )
+
+    def settle_update_downloads(self) -> None:
+        """Delete partial files, or leave them, after the worker has exited."""
+        if not self._update_stop:
+            return
+        transfers = []
+        seen: set[int] = set()
+        for transfer in list(self._update_transfers) + list(self.active_transfers) + list(self.manual_transfers):
+            marker = id(transfer)
+            if marker in seen:
+                continue
+            seen.add(marker)
+            transfers.append(transfer)
+        settle_incomplete_downloads(
+            transfers,
+            self.cfg.download_dir,
+            clean=bool(self.cfg.clean_incomplete_on_fail),
+        )
+
     async def _abandon_transfers(self, transfers) -> None:
         if self.client:
             for transfer in list(transfers):
-                try:
-                    await abort_transfer(self.client, transfer)
-                    log.info("Stopped %s", transfer_filename(transfer))
-                except Exception:
-                    log.exception("Could not abort %s", transfer_filename(transfer))
-        if transfers:
+                await self._stop_download(transfer)
+        if transfers and not self._update_stop:
             self.discard_failed_downloads(list(transfers))
+        elif self._update_stop:
+            self._remember_update_transfers(transfers)
         self.active_transfers = []
         self.cancel_requested = False
 
@@ -2035,10 +2173,15 @@ class Worker:
         if not self.client:
             return
         for transfer in targets:
+            if state_name(transfer) in _FINISHED_DOWNLOAD:
+                continue
             try:
                 await abort_transfer(self.client, transfer)
                 log.info("Cancelled %s", transfer_filename(transfer))
-            except Exception:
+            except Exception as exc:
+                if type(exc).__name__ == "InvalidStateError":
+                    log.info("Cancelled %s", transfer_filename(transfer))
+                    continue
                 log.exception("Could not abort %s", transfer_filename(transfer))
 
     def soulseek_logged_in(self) -> bool:
@@ -3466,6 +3609,11 @@ class Worker:
                 self._mark_track(hole, signal)
                 return "halt"
 
+        if (self._update_stop or self.control.is_stopped()) and state_name(transfer) != "COMPLETE":
+            await self._abandon_transfers([transfer])
+            self._mark_track(hole, "stop")
+            return "halt"
+
         self.remember_completed([transfer], artist, title, "track")
         self.active_transfers = []
         self.maybe_auto_import()
@@ -3897,6 +4045,10 @@ class Worker:
 
         await stage_finished()
         self.remember_completed(transfers, artist, title, "album")
+        if self._update_stop or self.control.is_stopped():
+            await self._abandon_transfers([item for item in transfers if state_name(item) != "COMPLETE"])
+            self._mark_album(album_id, artist, title, "stop")
+            return "halt", "stop"
         self.active_transfers = []
         self.maybe_auto_import()
         complete_transfers = [t for t in transfers if state_name(t) == "COMPLETE"]
@@ -4572,8 +4724,7 @@ class Worker:
                 break
             if self.control.is_stopped():
                 for _, transfer, _link in paired:
-                    if state_name(transfer) not in {"COMPLETE", "FAILED", "ABORTED"}:
-                        await abort_transfer(self.client, transfer)
+                    await self._stop_download(transfer)
                 break
             done = sum(1 for name in names if name == "COMPLETE")
             if announce and self.step.kind in {"queued", "downloading"}:
@@ -4779,8 +4930,7 @@ class Worker:
                         break
                     if self.control.is_stopped():
                         for _, transfer, _link in started:
-                            if state_name(transfer) not in {"COMPLETE", "FAILED", "ABORTED"}:
-                                await abort_transfer(self.client, transfer)
+                            await self._stop_download(transfer)
                         break
                     if should_cancel is not None and should_cancel():
                         break
