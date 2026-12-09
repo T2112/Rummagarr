@@ -9,11 +9,13 @@ import threading
 import time
 from pathlib import Path
 
+import pytest
+
 from changelog_notes import changelog_section
 from process_launch import popen_hidden
 from tests.conftest import make_worker
 from updater import update_helper_script
-from worker import release_share_executor, share_scan_executor
+from worker import ShareScanExecutor, release_share_executor, share_scan_executor
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -50,6 +52,64 @@ def test_helper_rejects_a_folder_before_hashing():
     assert "The installer could not be hashed, so it was not started" in script
     assert "PathType Leaf" in script
     assert "PathType Container" in script
+
+
+def test_submit_during_shutdown_does_not_leave_the_future_pending():
+    """Shutdown landing between the stop check and the queue put must not stick.
+
+    The put is held until shutdown has been asked to run. If the job is queued
+    after the lock is released, shutdown can wake the worker and leave first,
+    and the Future never finishes.
+    """
+    pool = ShareScanExecutor(max_workers=1)
+    started = threading.Event()
+    release = threading.Event()
+    pool.submit(lambda: started.set() or release.wait(5))
+    assert started.wait(2)
+
+    entered = threading.Event()
+    go = threading.Event()
+    real_put = pool._queue.put
+
+    def put(item, *args, **kwargs):
+        if item is not None and not entered.is_set():
+            entered.set()
+            go.wait(2)
+        real_put(item, *args, **kwargs)
+
+    pool._queue.put = put
+    box: dict = {}
+
+    def do_submit() -> None:
+        box["future"] = pool.submit(lambda: "done")
+
+    thread = threading.Thread(target=do_submit)
+    stopper = threading.Thread(target=lambda: pool.shutdown(wait=False, cancel_futures=True))
+    thread.start()
+    assert entered.wait(2)
+    stopper.start()
+    time.sleep(0.05)
+    go.set()
+    thread.join(3)
+    stopper.join(3)
+    future = box["future"]
+    deadline = time.monotonic() + 2
+    while not future.done() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert future.done()
+    release.set()
+
+
+@pytest.mark.filterwarnings("ignore:Exception in thread:pytest.PytestUnhandledThreadExceptionWarning")
+def test_system_exit_in_a_scan_is_not_stored_on_the_future():
+    pool = ShareScanExecutor(max_workers=1)
+    future = pool.submit(lambda: (_ for _ in ()).throw(SystemExit(3)))
+    deadline = time.monotonic() + 2
+    while any(thread.is_alive() for thread in pool._threads) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not future.done()
+    assert not any(thread.is_alive() for thread in pool._threads)
+    pool.shutdown(wait=False, cancel_futures=True)
 
 
 def test_share_scan_shutdown_returns_while_a_job_is_running():

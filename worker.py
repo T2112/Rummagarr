@@ -323,7 +323,9 @@ class ShareScanExecutor(Executor):
                 future.set_exception(RuntimeError("share scan has stopped"))
                 return future
             self._start_worker()
-        self._queue.put((future, fn, args, kwargs))
+            # Queue before releasing the lock. A shutdown that lands after the
+            # check and before the put would leave this Future pending forever.
+            self._queue.put((future, fn, args, kwargs))
         return future
 
     def _start_worker(self) -> None:
@@ -348,7 +350,7 @@ class ShareScanExecutor(Executor):
                 continue
             try:
                 result = fn(*args, **kwargs)
-            except BaseException as exc:
+            except Exception as exc:
                 future.set_exception(exc)
             else:
                 future.set_result(result)
@@ -361,17 +363,20 @@ class ShareScanExecutor(Executor):
             already = self._shutdown
             self._shutdown = True
             workers = list(self._threads)
-        if cancel_futures:
-            while True:
-                try:
-                    item = self._queue.get_nowait()
-                except queue.Empty:
-                    break
-                if item is not None:
-                    item[0].cancel()
-        if not already:
-            for _thread in workers:
-                self._queue.put(None)
+            pending: list[Future] = []
+            if cancel_futures:
+                while True:
+                    try:
+                        item = self._queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if item is not None:
+                        pending.append(item[0])
+            if not already:
+                for _thread in workers:
+                    self._queue.put(None)
+        for future in pending:
+            future.cancel()
 
 
 def share_scan_executor() -> ShareScanExecutor:

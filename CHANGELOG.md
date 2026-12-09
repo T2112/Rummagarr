@@ -16,6 +16,7 @@ All notable changes to this project are documented here.
 
 ### Fixed
 
+- A share scan submitted at the same moment the pool is stopping no longer sits unfinished. The job is placed on the queue under the same lock that records the stop, so a reconnect cannot wait on that scan until the next one is scheduled. `SystemExit` and `KeyboardInterrupt` in a scan thread are not stored on the job. They end that thread.
 - Closing the window during a share scan no longer holds the process until the scan finishes. 1.21.2 marked the scan threads as daemons, but it still registered them with CPython's thread-pool exit hook. That hook joins the threads when the interpreter exits, daemon or not, so a directory walk already in progress could still run past the update helper's 60 second wait. The scan now uses its own queue and plain daemon threads that the interpreter does not join. `shutdown` returns immediately, including the `shutdown()` call aioslsk makes. An in-progress scan cannot hold exit.
 - If Rummagarr is still running when the helper has waited 60 seconds, the helper logs `app still running after 60s, continuing` and goes on. A missing or empty installer checksum is checked inside that same path, so the reason is written to `%LOCALAPPDATA%\Rummagarr\update-helper.log` and the previous app is started again. The installer is not started. The SHA-256 check still fails closed.
 
