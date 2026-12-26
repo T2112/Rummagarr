@@ -715,7 +715,7 @@ def test_notes_say_older_installs_still_run_the_old_updater():
     assert "github.com" in section
     assert "started again" in section
     assert "already published" in section
-    assert (Path(__file__).resolve().parents[1] / "VERSION").read_text(encoding="utf-8").strip() == "1.21.0"
+    assert (Path(__file__).resolve().parents[1] / "VERSION").read_text(encoding="utf-8").strip() == "1.22.0"
 
 
 def test_installer_launch_is_a_silent_upgrade(tmp_path):

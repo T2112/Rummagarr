@@ -156,6 +156,43 @@ class LidarrClient:
     def albums(self) -> list[dict[str, Any]]:
         return self._get("/album") or []
 
+    def root_folders(self) -> list[dict[str, Any]]:
+        payload = self._get("/rootfolder") or []
+        return payload if isinstance(payload, list) else []
+
+    def track_files_for_album(self, album_id: int) -> list[dict[str, Any]]:
+        payload = self._get("/trackFile", params={"albumId": int(album_id)}) or []
+        return payload if isinstance(payload, list) else []
+
+    def manual_import(self, folder: str) -> list[dict[str, Any]]:
+        payload = self._get("/manualimport", params={"folder": folder}) or []
+        return payload if isinstance(payload, list) else []
+
+    def queue_records(self) -> list[dict[str, Any]]:
+        """Every page of Lidarr's queue. Used to keep leftovers Lidarr is still handling."""
+        records: list[dict[str, Any]] = []
+        page_size = 50
+        for page in range(1, 21):
+            data = self._get(
+                "/queue",
+                params={
+                    "page": page,
+                    "pageSize": page_size,
+                    "includeUnknownArtistItems": "true",
+                },
+            )
+            chunk = data.get("records") if isinstance(data, dict) else data
+            if not isinstance(chunk, list) or not chunk:
+                break
+            records.extend(item for item in chunk if isinstance(item, dict))
+            if len(chunk) < page_size:
+                break
+        return records
+
+    def commands(self) -> list[dict[str, Any]]:
+        payload = self._get("/command") or []
+        return payload if isinstance(payload, list) else []
+
     def albums_for_artist(self, artist_id: int) -> list[dict[str, Any]]:
         return self._get("/album", params={"artistId": artist_id}) or []
 

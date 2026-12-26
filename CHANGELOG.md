@@ -4,6 +4,14 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [1.22.0] — 2026-12-26
+
+### Added
+
+- Cleanup in the sidebar, right after Health, scans `[paths].complete_dir` for leftovers Lidarr already imported. The scan is a dry run on a background thread, with a progress count and Cancel. Results list each file with the matched artist and album, why it matched, the quality comparison, and the size. Review leftovers are a separate group and start unchecked. Cover art, `.nfo`, `.lrc`, `.txt`, and similar sidecar files start unchecked, and they can be selected only when every audio file in that folder is a confirmed leftover. Delete Selected asks first. There is no automatic cleanup. Scan results expire after 30 minutes.
+- A leftover is offered only when every configured Lidarr instance that can see its folder agrees the track is imported. Folder names are hints, not proof. Each file is tied to one Lidarr track by MusicBrainz tags and Lidarr's read-only manual-import listing. Unsure files stay. A leftover that is higher quality than the library copy, or whose quality cannot be compared, stays. Partial albums are judged file by file.
+- Cleanup refuses to scan when any Lidarr instance is unreachable, when root folders cannot be read, or when the complete folder equals, contains, or sits inside a Lidarr root folder. Active downloads, staged folders, Lidarr's queue, running commands, the import thread, and unfinished bridge grabs keep those files. Removal also waits until downloads are stopped or paused. Files go to the Windows Recycle Bin. If the Recycle Bin is not available, Cleanup deletes nothing.
+
 ### Maintenance
 
 - Actions artifact storage was over the account quota, so uploads were refused. `.github/workflows/cleanup-artifacts.yml` deletes workflow-run artifacts whose `created_at` is older than 7 days. It runs every Monday at 06:15 UTC. Actions → Cleanup artifacts → Run workflow starts it with a `days` input (default 7). The job pages through every workflow artifact, logs each deleted name, id, size, and `created_at`, and logs a total. Its token is `actions: write`, and it lists and deletes workflow artifacts only. The Windows installer artifact expires after 7 days. The release job copies that file onto the GitHub Release in the same run, and the published installer remains that release asset.

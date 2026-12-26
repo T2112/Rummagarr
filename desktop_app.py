@@ -41,6 +41,7 @@ from bridge_net import (
     url_host_is_local,
     windows_firewall_prompt,
 )
+from cleanup import CleanupScanner, format_size, remove_selected
 from library_report import (
     delete_inside,
     format_summary,
@@ -2956,6 +2957,8 @@ class DesktopApp(tk.Tk):
         self._update_busy = False
         self._update_manual = False
         self._shutting_down = False
+        self._ui_alive = threading.Event()
+        self._ui_alive.set()
         self._worker_was_running = False
         self._update_prompt: UpdatePrompt | None = None
         self._download_progress: DownloadProgress | None = None
@@ -3022,6 +3025,12 @@ class DesktopApp(tk.Tk):
             except Exception:
                 pass
             self._browse_cache_db = None
+        alive = self.__dict__.get("_ui_alive")
+        if alive is not None:
+            alive.clear()
+        cancel = self.__dict__.get("_cleanup_cancel")
+        if cancel is not None:
+            cancel.set()
         self._shutting_down = True
         self._drop_tk_cycles()
         try:
@@ -3108,6 +3117,7 @@ class DesktopApp(tk.Tk):
         self.dashboard_tab = ttk.Frame(self.content, style="Main.TFrame", padding=(self.px(22), self.px(18), self.px(22), self.px(14)))
         self.stats_tab = ttk.Frame(self.content, style="Main.TFrame", padding=(self.px(22), self.px(18), self.px(22), self.px(14)))
         self.health_tab = ttk.Frame(self.content, style="Main.TFrame", padding=(self.px(22), self.px(18), self.px(22), self.px(14)))
+        self.cleanup_tab = ttk.Frame(self.content, style="Main.TFrame", padding=(self.px(22), self.px(18), self.px(22), self.px(14)))
         self.search_tab = ttk.Frame(self.content, style="Main.TFrame", padding=(self.px(22), self.px(18), self.px(22), self.px(14)))
         self.browse_tab = ttk.Frame(self.content, style="Main.TFrame", padding=(self.px(22), self.px(18), self.px(22), self.px(14)))
         self.messages_tab = ttk.Frame(self.content, style="Main.TFrame", padding=(self.px(22), self.px(18), self.px(22), self.px(14)))
@@ -3119,6 +3129,7 @@ class DesktopApp(tk.Tk):
         self._add_nav(self.sidebar, "Dashboard", self.dashboard_tab)
         self._add_nav(self.sidebar, "Stats", self.stats_tab)
         self._add_nav(self.sidebar, "Health", self.health_tab)
+        self._add_nav(self.sidebar, "Cleanup", self.cleanup_tab)
         self._add_nav(self.sidebar, "Search", self.search_tab)
         self._add_nav(self.sidebar, "Browse", self.browse_tab)
         self._add_nav(self.sidebar, "Messages", self.messages_tab)
@@ -3146,6 +3157,7 @@ class DesktopApp(tk.Tk):
         self._build_dashboard(self.dashboard_tab)
         self._build_stats(self.stats_tab)
         self._build_health(self.health_tab)
+        self._build_cleanup(self.cleanup_tab)
         self._build_search(self.search_tab)
         self._build_browse(self.browse_tab)
         self._build_messages(self.messages_tab)
@@ -3172,6 +3184,7 @@ class DesktopApp(tk.Tk):
             self.dashboard_tab,
             self.stats_tab,
             self.health_tab,
+            self.cleanup_tab,
             self.search_tab,
             self.browse_tab,
             self.messages_tab,
@@ -3187,6 +3200,8 @@ class DesktopApp(tk.Tk):
             self.refresh_stats()
         elif page is self.health_tab:
             self.refresh_health()
+        elif page is self.cleanup_tab:
+            self._cleanup_page_shown()
         elif page is self.messages_tab:
             self._message_signature = None
             self.refresh_messages()
@@ -3758,6 +3773,177 @@ class DesktopApp(tk.Tk):
                 return root
         return Path(self.worker.cfg.complete_dir)
 
+    def _build_cleanup(self, parent: ttk.Frame) -> None:
+        self._page_header(
+            parent,
+            "Cleanup",
+            "Leftover files in the complete folder that every Lidarr instance already imported. Nothing is removed until you choose Delete Selected.",
+        )
+        bar = ttk.Frame(parent, style="Main.TFrame")
+        bar.pack(fill="x", pady=(self.px(12), self.px(8)))
+        ttk.Button(bar, text="Scan", command=self.start_cleanup_scan).pack(side="left")
+        self.cleanup_cancel_btn = ttk.Button(bar, text="Cancel", command=self.cancel_cleanup_scan)
+        self.cleanup_cancel_btn.pack(side="left", padx=(8, 0))
+        ttk.Button(bar, text="Delete Selected", command=self.delete_cleanup_selected).pack(side="left", padx=(8, 0))
+        self.cleanup_status = tk.StringVar(value="Scan the complete folder to preview leftovers.")
+        ttk.Label(bar, textvariable=self.cleanup_status, style="Muted.TLabel").pack(side="left", padx=(12, 0))
+        self.cleanup_progress = ttk.Progressbar(parent, mode="determinate")
+        self.cleanup_progress.pack(fill="x", pady=(0, self.px(8)))
+        holder = ttk.Frame(parent, style="Main.TFrame")
+        holder.pack(fill="both", expand=True)
+        self.cleanup_canvas = tk.Canvas(holder, highlightthickness=0, bd=0)
+        scroll = ttk.Scrollbar(holder, orient="vertical", command=self.cleanup_canvas.yview)
+        self.cleanup_canvas.configure(yscrollcommand=scroll.set)
+        self.cleanup_canvas.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        self.cleanup_list = ttk.Frame(self.cleanup_canvas, style="Main.TFrame")
+        self._cleanup_window = self.cleanup_canvas.create_window((0, 0), window=self.cleanup_list, anchor="nw")
+        self.cleanup_list.bind("<Configure>", lambda _event: self.cleanup_canvas.configure(scrollregion=self.cleanup_canvas.bbox("all")))
+        self.cleanup_canvas.bind("<Configure>", lambda event: self.cleanup_canvas.itemconfigure(self._cleanup_window, width=event.width))
+        self._cleanup_scan = None
+        self._cleanup_vars: dict[str, tk.BooleanVar] = {}
+        self._cleanup_cancel = threading.Event()
+        self._cleanup_busy = False
+        self.cleanup_cancel_btn.state(["disabled"])
+
+    def _cleanup_page_shown(self) -> None:
+        if self._cleanup_scan is None and not self._cleanup_busy:
+            self.start_cleanup_scan()
+
+    def start_cleanup_scan(self) -> None:
+        if self._cleanup_busy:
+            return
+        self._cleanup_busy = True
+        self._cleanup_cancel = threading.Event()
+        self.cleanup_cancel_btn.state(["!disabled"])
+        self.cleanup_status.set("Scanning the complete folder…")
+        self.cleanup_progress.configure(value=0, maximum=1)
+        self._clear_cleanup_list()
+
+        alive = self._ui_alive
+        cancel = self._cleanup_cancel
+        cfg = self.worker.cfg
+        worker = self.worker
+
+        def work() -> None:
+            scanner = CleanupScanner(cfg, worker)
+
+            def progress(done: int, total: int, name: str) -> None:
+                if alive.is_set():
+                    self._post(lambda: self._cleanup_progress(done, total, name))
+
+            result = scanner.scan(on_progress=progress, should_cancel=cancel.is_set)
+            if not alive.is_set():
+                return
+            self._post(lambda: self._cleanup_scan_finished(result))
+
+        threading.Thread(target=work, name="cleanup-scan", daemon=True).start()
+
+    def cancel_cleanup_scan(self) -> None:
+        self._cleanup_cancel.set()
+        self.cleanup_status.set("Cancelling the scan…")
+
+    def _cleanup_progress(self, done: int, total: int, name: str) -> None:
+        ceiling = max(1, int(total))
+        self.cleanup_progress.configure(maximum=ceiling, value=min(int(done), ceiling))
+        self.cleanup_status.set(f"Scanning {done}/{total}: {name}")
+
+    def _cleanup_scan_finished(self, result) -> None:
+        self._cleanup_busy = False
+        self.cleanup_cancel_btn.state(["disabled"])
+        self._cleanup_scan = result
+        if result.cancelled:
+            self.cleanup_status.set("Scan cancelled.")
+            return
+        if result.error:
+            self.cleanup_status.set(result.error)
+            return
+        self._paint_cleanup(result)
+        count = sum(1 for item in result.items if item.candidate)
+        self.cleanup_status.set(
+            f"{count} candidate file(s), {format_size(result.reclaimable)} reclaimable. Results expire after 30 minutes."
+        )
+
+    def _clear_cleanup_list(self) -> None:
+        for child in self.cleanup_list.winfo_children():
+            child.destroy()
+        self._cleanup_vars = {}
+
+    def _paint_cleanup(self, result) -> None:
+        self._clear_cleanup_list()
+        groups = (("leftover", "Imported leftovers"), ("review", "Review"))
+        for key, title in groups:
+            rows = [item for item in result.items if item.group == key]
+            if not rows:
+                continue
+            ttk.Label(self.cleanup_list, text=title, style="PageTitle.TLabel").pack(anchor="w", pady=(self.px(8), self.px(4)))
+            folders: dict[str, list] = {}
+            for item in rows:
+                folders.setdefault(str(item.folder), []).append(item)
+            for folder, items in folders.items():
+                ttk.Label(self.cleanup_list, text=folder, style="Muted.TLabel").pack(anchor="w")
+                for item in items:
+                    var = tk.BooleanVar(value=bool(item.checked and item.candidate))
+                    self._cleanup_vars[str(item.path)] = var
+                    line = ttk.Frame(self.cleanup_list, style="Main.TFrame")
+                    line.pack(fill="x", pady=1)
+                    box = ttk.Checkbutton(line, variable=var)
+                    box.pack(side="left")
+                    if not item.candidate:
+                        box.state(["disabled"])
+                    detail = (
+                        f"{item.path.name}  ·  {item.artist or '—'} — {item.album or '—'}  ·  "
+                        f"{item.reason}  ·  {item.quality or '—'}  ·  {format_size(item.size)}"
+                    )
+                    ttk.Label(line, text=detail).pack(side="left", padx=(6, 0))
+
+    def delete_cleanup_selected(self) -> None:
+        scan = self._cleanup_scan
+        if scan is None:
+            self.cleanup_status.set("Scan first.")
+            return
+        if scan.expired():
+            self.cleanup_status.set("Scan results expired. Scan again before removing files.")
+            return
+        chosen = []
+        for item in scan.items:
+            var = self._cleanup_vars.get(str(item.path))
+            if var is not None and var.get() and item.candidate:
+                chosen.append(item.path)
+        if not chosen:
+            self.cleanup_status.set("Select at least one file.")
+            return
+        if not messagebox.askyesno(
+            "Delete Selected",
+            f"Send {len(chosen)} file(s) to the Recycle Bin?",
+            parent=self,
+        ):
+            return
+        self.cleanup_status.set("Removing selected files…")
+
+        alive = self._ui_alive
+        cfg = self.worker.cfg
+        worker = self.worker
+
+        def work() -> None:
+            outcome = remove_selected(cfg, worker, scan, chosen)
+            if alive.is_set():
+                self._post(lambda: self._cleanup_remove_finished(outcome))
+
+        threading.Thread(target=work, name="cleanup-remove", daemon=True).start()
+
+    def _cleanup_remove_finished(self, outcome) -> None:
+        if outcome.error:
+            self.cleanup_status.set(outcome.error)
+            self.notice_var.set(outcome.error)
+        else:
+            text = f"Moved {len(outcome.recycled)} file(s) to the Recycle Bin."
+            if outcome.skipped:
+                text += f" Skipped {len(outcome.skipped)}."
+            self.cleanup_status.set(text)
+            self.notice_var.set(text)
+        self.start_cleanup_scan()
+
     def _build_status(self, parent: ttk.Frame) -> None:
         self._page_header(parent, "Status", "Soulseek worker for Lidarr wanted music")
         controls = ttk.Frame(parent, style="Main.TFrame")
@@ -3976,6 +4162,12 @@ class DesktopApp(tk.Tk):
 
     def _on_close(self) -> None:
         self._shutting_down = True
+        alive = self.__dict__.get("_ui_alive")
+        if alive is not None:
+            alive.clear()
+        cancel = self.__dict__.get("_cleanup_cancel")
+        if cancel is not None:
+            cancel.set()
         try:
             self.worker.control.stop()
         except Exception:
@@ -4260,9 +4452,14 @@ class DesktopApp(tk.Tk):
             self._refresh_wanted_sql(counts=False)
 
     def _post(self, func) -> None:
+        alive = self.__dict__.get("_ui_alive")
+        if alive is not None and not alive.is_set():
+            return
+        if self.__dict__.get("_shutting_down"):
+            return
         try:
             self.after(0, func)
-        except tk.TclError:
+        except (tk.TclError, RuntimeError, RecursionError):
             pass
 
     def _sync_finished_db(

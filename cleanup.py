@@ -1,0 +1,1475 @@
+"""Find leftover complete-folder files that Lidarr already imported.
+
+A file is a candidate only when every check agrees. Anything unsure is kept.
+Removal is a separate step: the worker must be stopped or paused, Lidarr
+evidence is read again, and files go to the Recycle Bin.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import sqlite3
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from lidarr_client import LidarrClient, LidarrUnreachable
+from match import AUDIO_EXT, LOSSLESS_EXT, rank_from_quality_name
+from recycle import (
+    RECYCLE_UNAVAILABLE,
+    RecycleError,
+    contained_in_root,
+    recycle_file,
+    recycle_precheck,
+)
+from worker import safe_name
+
+log = logging.getLogger("rummagarr")
+
+SCAN_TTL_SECONDS = 30 * 60
+RECENT_WRITE_SECONDS = 15 * 60
+REMOVAL_CACHE_SECONDS = 3 * 60
+SIDECAR_EXT = {
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".gif",
+    ".bmp",
+    ".webp",
+    ".nfo",
+    ".lrc",
+    ".txt",
+    ".cue",
+    ".log",
+    ".m3u",
+    ".m3u8",
+    ".sfv",
+    ".md5",
+    ".accurip",
+}
+_ACTIVE_JOB = {"downloading", "staged"}
+_BUSY_STEPS = {"queued", "downloading", "converting"}
+_FINISHED_GRAB = {"pausedup", "uploaded", "stalledup", "checkingup", "forcedup"}
+_MB_TRACK = "musicbrainz_trackid"
+_MB_RELEASE = "musicbrainz_albumid"
+_MB_GROUP = "musicbrainz_releasegroupid"
+_ID3_TXXX = {
+    "musicbrainz track id": _MB_TRACK,
+    "musicbrainz album id": _MB_RELEASE,
+    "musicbrainz release group id": _MB_GROUP,
+}
+
+
+class CleanupError(RuntimeError):
+    """Scan or removal cannot proceed."""
+
+
+@dataclass
+class FileStat:
+    size: int
+    mtime: float
+    ctime: float
+
+
+@dataclass
+class TagIds:
+    recording_ids: set[str] = field(default_factory=set)
+    track_ids: set[str] = field(default_factory=set)
+    release_ids: set[str] = field(default_factory=set)
+    group_ids: set[str] = field(default_factory=set)
+    disagree: bool = False
+
+
+@dataclass
+class CleanupItem:
+    path: Path
+    folder: Path
+    group: str
+    kind: str
+    candidate: bool
+    checked: bool
+    artist: str = ""
+    album: str = ""
+    reason: str = ""
+    quality: str = ""
+    size: int = 0
+    stat: FileStat | None = None
+    album_ids: dict[str, int] = field(default_factory=dict)
+    library_paths: dict[str, str] = field(default_factory=dict)
+    track_ids: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass
+class ScanResult:
+    started_at: float
+    root: Path
+    items: list[CleanupItem] = field(default_factory=list)
+    error: str = ""
+    cancelled: bool = False
+    reclaimable: int = 0
+
+    def expired(self, now: float | None = None) -> bool:
+        stamp = time.time() if now is None else now
+        return (stamp - self.started_at) > SCAN_TTL_SECONDS
+
+
+@dataclass
+class RemovalResult:
+    recycled: list[Path] = field(default_factory=list)
+    skipped: list[tuple[Path, str]] = field(default_factory=list)
+    error: str = ""
+    stopped: bool = False
+
+
+def format_size(num: int) -> str:
+    value = float(max(0, int(num or 0)))
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            if unit == "B":
+                return f"{int(value)} {unit}"
+            return f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{int(num)} B"
+
+
+def _fold_path(path: str | Path) -> str:
+    text = str(path or "").replace("/", "\\").rstrip("\\")
+    return os.path.normcase(text)
+
+
+def _paths_equal(left: str | Path, right: str | Path) -> bool:
+    if not left or not right:
+        return False
+    if _fold_path(left) == _fold_path(right):
+        return True
+    try:
+        return Path(os.path.realpath(left)) == Path(os.path.realpath(right))
+    except OSError:
+        return False
+
+
+def _is_relative_to(path: Path, root: Path) -> bool:
+    try:
+        Path(os.path.realpath(path)).relative_to(Path(os.path.realpath(root)))
+        return True
+    except (ValueError, OSError):
+        try:
+            Path(os.path.abspath(path)).relative_to(Path(os.path.abspath(root)))
+            return True
+        except (ValueError, OSError):
+            return False
+
+
+def _overlap(left: Path, right: Path) -> bool:
+    a = _fold_path(left)
+    b = _fold_path(right)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    sep = "\\"
+    if a.startswith(b + sep) or b.startswith(a + sep):
+        return True
+    try:
+        return _is_relative_to(Path(left), Path(right)) or _is_relative_to(Path(right), Path(left))
+    except OSError:
+        return False
+
+
+def map_under(local_path: Path, complete_dir: Path, remote_root: str) -> str:
+    """complete_dir prefix replaced with remote_root. Local path when remote is blank."""
+    remote = (remote_root or "").strip()
+    local_path = Path(local_path)
+    if not remote:
+        return str(local_path)
+    try:
+        rel = local_path.resolve().relative_to(Path(complete_dir).resolve())
+    except (ValueError, OSError):
+        try:
+            rel = Path(os.path.abspath(local_path)).relative_to(Path(os.path.abspath(complete_dir)))
+        except ValueError:
+            return str(local_path)
+    windows = "\\" in remote or (len(remote) >= 2 and remote[1] == ":")
+    if windows:
+        base = remote.replace("/", "\\").rstrip("\\")
+        tail = "\\".join(rel.parts)
+        return f"{base}\\{tail}" if tail else base
+    base = remote.rstrip("/")
+    tail = "/".join(rel.parts)
+    return f"{base}/{tail}" if tail else base
+
+
+def reverse_map(remote_path: str, complete_dir: Path, remote_root: str) -> Path | None:
+    """Turn a Lidarr or bridge path back into a path under complete_dir."""
+    text = (remote_path or "").strip()
+    if not text:
+        return None
+    remote = (remote_root or "").strip()
+    if remote:
+        left = _fold_path(text)
+        base = _fold_path(remote)
+        if left == base:
+            return Path(complete_dir)
+        prefix = base + "\\"
+        if left.startswith(prefix):
+            tail = text.replace("/", "\\")[len(remote.replace("/", "\\").rstrip("\\")) :].lstrip("\\")
+            return Path(complete_dir).joinpath(*[part for part in tail.split("\\") if part])
+    candidate = Path(text)
+    if _is_relative_to(candidate, Path(complete_dir)) or _paths_equal(candidate, complete_dir):
+        return candidate
+    return None
+
+
+def file_stat(path: Path) -> FileStat | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return FileStat(size=int(st.st_size), mtime=float(st.st_mtime), ctime=float(st.st_ctime))
+
+
+def recently_written(path: Path, *, now: float | None = None, window: float = RECENT_WRITE_SECONDS) -> bool:
+    stamp = file_stat(path)
+    if stamp is None:
+        return True
+    current = time.time() if now is None else now
+    newest = max(stamp.mtime, stamp.ctime)
+    return (current - newest) < window
+
+
+def _first_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            text = _first_text(item)
+            if text:
+                return text
+        return ""
+    if isinstance(value, bytes):
+        try:
+            return value.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            return value.decode("latin-1", errors="ignore").strip()
+    return str(value).strip()
+
+
+def _add_id(bucket: set[str], value: Any) -> None:
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            _add_id(bucket, item)
+        return
+    text = _first_text(value)
+    if text:
+        bucket.add(text.casefold())
+
+
+def read_tag_ids(path: Path) -> TagIds:
+    """Raw MusicBrainz ids. Never uses mutagen's easy interface."""
+    ids = TagIds()
+    ext = path.suffix.lower()
+    try:
+        if ext == ".flac":
+            _read_vorbis(path, ids, kind="flac")
+        elif ext in {".ogg", ".opus"}:
+            _read_vorbis(path, ids, kind="ogg" if ext == ".ogg" else "opus")
+        elif ext == ".mp3":
+            _read_id3(path, ids)
+        elif ext in {".m4a", ".mp4", ".alac"}:
+            _read_mp4(path, ids)
+    except Exception:
+        log.info("Could not read tags on %s", path.name)
+        return TagIds()
+    recording = set(ids.recording_ids)
+    tracks = set(ids.track_ids)
+    if len(recording) > 1 or len(tracks) > 1:
+        ids.disagree = True
+    if recording and tracks and recording != tracks:
+        # UFID is a recording id. A different TXXX track id is a disagreement.
+        if not tracks.issubset(recording) and not recording.issubset(tracks):
+            ids.disagree = True
+    if len(ids.release_ids) > 1 or len(ids.group_ids) > 1:
+        ids.disagree = True
+    return ids
+
+
+def _read_vorbis(path: Path, ids: TagIds, *, kind: str) -> None:
+    if kind == "flac":
+        from mutagen.flac import FLAC
+
+        audio = FLAC(path)
+    elif kind == "opus":
+        from mutagen.oggopus import OggOpus
+
+        audio = OggOpus(path)
+    else:
+        from mutagen.oggvorbis import OggVorbis
+
+        audio = OggVorbis(path)
+    tags = audio.tags
+    if tags is None:
+        return
+    for key in list(tags.keys()):
+        folded = str(key).casefold()
+        values = tags.get(key)
+        if folded == "musicbrainz_trackid":
+            _add_id(ids.recording_ids, values)
+        elif folded == "musicbrainz_releasetrackid":
+            _add_id(ids.track_ids, values)
+        elif folded == "musicbrainz_albumid":
+            _add_id(ids.release_ids, values)
+        elif folded == "musicbrainz_releasegroupid":
+            _add_id(ids.group_ids, values)
+
+
+def _read_id3(path: Path, ids: TagIds) -> None:
+    from mutagen.id3 import ID3, ID3NoHeaderError
+
+    try:
+        tags = ID3(path)
+    except ID3NoHeaderError:
+        return
+    for frame in tags.values():
+        name = frame.__class__.__name__
+        if name == "TXXX":
+            desc = str(getattr(frame, "desc", "") or "").casefold()
+            mapped = _ID3_TXXX.get(desc)
+            if mapped == _MB_TRACK:
+                _add_id(ids.recording_ids, getattr(frame, "text", None))
+            elif mapped == _MB_RELEASE:
+                _add_id(ids.release_ids, getattr(frame, "text", None))
+            elif mapped == _MB_GROUP:
+                _add_id(ids.group_ids, getattr(frame, "text", None))
+            elif desc == "musicbrainz release track id":
+                _add_id(ids.track_ids, getattr(frame, "text", None))
+        elif name == "UFID":
+            owner = str(getattr(frame, "owner", "") or "").casefold()
+            if owner == "http://musicbrainz.org":
+                data = getattr(frame, "data", b"")
+                _add_id(ids.recording_ids, data)
+
+
+def _read_mp4(path: Path, ids: TagIds) -> None:
+    from mutagen.mp4 import MP4
+
+    audio = MP4(path)
+    prefix = "----:com.apple.itunes:"
+    for key in list(audio.keys()):
+        folded = str(key).casefold()
+        if not folded.startswith(prefix):
+            continue
+        name = folded[len(prefix) :]
+        values = audio.get(key)
+        if name == "musicbrainz track id":
+            _add_id(ids.recording_ids, values)
+        elif name == "musicbrainz album id":
+            _add_id(ids.release_ids, values)
+        elif name == "musicbrainz release group id":
+            _add_id(ids.group_ids, values)
+        elif name == "musicbrainz release track id":
+            _add_id(ids.track_ids, values)
+
+
+def leftover_quality_rank(path: Path) -> tuple[int | None, str]:
+    ext = path.suffix.lower().lstrip(".")
+    label = ext.upper() or "?"
+    try:
+        if ext == "flac":
+            from mutagen.flac import FLAC
+
+            info = FLAC(path).info
+            bits = int(getattr(info, "bits_per_sample", 0) or 0)
+            return 100, f"FLAC {bits}-bit" if bits else "FLAC"
+        if ext in LOSSLESS_EXT:
+            return 100, label
+        if ext == "mp3":
+            from mutagen.mp3 import MP3
+
+            info = MP3(path).info
+            bitrate = int(getattr(info, "bitrate", 0) or 0) // 1000
+            if bitrate <= 0:
+                return None, "MP3"
+            if bitrate >= 320:
+                return 60, f"MP3 {bitrate}"
+            if bitrate >= 256:
+                return 50, f"MP3 {bitrate}"
+            if bitrate >= 192:
+                return 40, f"MP3 {bitrate}"
+            if bitrate >= 160:
+                return 30, f"MP3 {bitrate}"
+            if bitrate >= 128:
+                return 20, f"MP3 {bitrate}"
+            return 10, f"MP3 {bitrate}"
+        if ext in {"m4a", "aac", "ogg", "opus"}:
+            return 40, label
+    except Exception:
+        return None, label
+    return None, label
+
+
+def library_quality_rank(track_file: dict | None) -> tuple[int | None, str]:
+    if not isinstance(track_file, dict):
+        return None, ""
+    quality = track_file.get("quality") if isinstance(track_file.get("quality"), dict) else {}
+    inner = quality.get("quality") if isinstance(quality.get("quality"), dict) else quality
+    name = str((inner or {}).get("name") or quality.get("name") or "")
+    rank = rank_from_quality_name(name) if name else 0
+    media = track_file.get("mediaInfo") if isinstance(track_file.get("mediaInfo"), dict) else {}
+    bitrate = str(media.get("audioBitRate") or "")
+    path = str(track_file.get("path") or "")
+    ext = Path(path).suffix.lower().lstrip(".")
+    if ext in LOSSLESS_EXT or "flac" in name.casefold() or "lossless" in name.casefold():
+        return 100, name or ext.upper() or "Lossless"
+    if rank:
+        return rank, name
+    digits = "".join(ch for ch in bitrate if ch.isdigit())
+    if ext == "mp3" and digits:
+        rate = int(digits)
+        if rate >= 320:
+            return 60, name or f"MP3 {rate}"
+        if rate >= 256:
+            return 50, name or f"MP3 {rate}"
+        if rate >= 192:
+            return 40, name or f"MP3 {rate}"
+        return 20, name or f"MP3 {rate}"
+    if name:
+        return None, name
+    return None, ext.upper()
+
+
+def quality_keeps_leftover(leftover: Path, track_file: dict | None) -> tuple[bool, str]:
+    """Keep when leftover is higher quality, or quality cannot be compared."""
+    left_rank, left_label = leftover_quality_rank(leftover)
+    lib_rank, lib_label = library_quality_rank(track_file)
+    shown = f"{left_label} vs {lib_label}".strip(" vs")
+    if left_rank is None or lib_rank is None:
+        return True, shown or "quality unknown"
+    if left_rank > lib_rank:
+        return True, shown
+    return False, shown
+
+
+def lidarr_instances_from(cfg) -> list[dict]:
+    rows = list(getattr(cfg, "lidarr_instances", None) or [])
+    cleaned = []
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url") or "").strip()
+        key = str(item.get("api_key") or "").strip()
+        if not url or not key:
+            continue
+        cleaned.append(
+            {
+                "name": str(item.get("name") or "Home").strip() or "Home",
+                "url": url,
+                "api_key": key,
+                "scan_path": str(item.get("scan_path") or getattr(cfg, "lidarr_scan_path", "") or ""),
+            }
+        )
+    if cleaned:
+        return cleaned
+    return [
+        {
+            "name": "Home",
+            "url": str(getattr(cfg, "lidarr_url", "") or ""),
+            "api_key": str(getattr(cfg, "lidarr_api_key", "") or ""),
+            "scan_path": str(getattr(cfg, "lidarr_scan_path", "") or ""),
+        }
+    ]
+
+
+def bridge_db_path(cfg) -> Path:
+    state = Path(getattr(cfg, "state_db"))
+    return state.with_name(state.stem + "-bridge.sqlite3")
+
+
+def read_bridge_grabs(cfg) -> tuple[list[dict] | None, str]:
+    """None, reason when the bridge DB must be readable and is not."""
+    path = bridge_db_path(cfg)
+    enabled = bool(getattr(cfg, "bridge_enabled", False))
+    exists = path.is_file()
+    if not enabled and not exists:
+        return [], ""
+    if not exists:
+        return None, "Bridge database is missing"
+    try:
+        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            rows = []
+            for digest, payload, _torrent in db.execute("SELECT hash, payload, torrent FROM bridge_grabs"):
+                data = json.loads(payload)
+                if isinstance(data, dict):
+                    data.setdefault("hash", digest)
+                    rows.append(data)
+            return rows, ""
+        finally:
+            db.close()
+    except Exception:
+        log.exception("Could not read the bridge database")
+        return None, "Bridge database cannot be read"
+
+
+def unfinished_grabs(rows: list[dict]) -> list[dict]:
+    found = []
+    for row in rows:
+        state = str(row.get("state") or "").casefold()
+        if state in {"", "offered"}:
+            continue
+        if state in _FINISHED_GRAB:
+            continue
+        found.append(row)
+    return found
+
+
+def _folder_protected_by_name(folder_name: str, artist: str, album: str) -> bool:
+    name = (folder_name or "").casefold()
+    base = f"{safe_name(artist)} - {safe_name(album)}".casefold()
+    if not base.strip(" -"):
+        return False
+    return name == base or name.startswith(base + " (")
+
+
+def protected_folder_names(store) -> set[str]:
+    names: set[str] = set()
+    jobs = {int(row["album_id"]): row for row in store.list_jobs() if row.get("album_id") is not None}
+    for row in store.list_jobs():
+        if str(row.get("status") or "") not in _ACTIVE_JOB:
+            continue
+        artist = str(row.get("artist") or "")
+        album = str(row.get("title") or "")
+        names.add(f"{safe_name(artist)} - {safe_name(album)}".casefold())
+    for row in store.list_track_jobs():
+        if str(row.get("status") or "") not in _ACTIVE_JOB:
+            continue
+        artist = str(row.get("artist") or "")
+        album_id = row.get("album_id")
+        album_row = jobs.get(int(album_id)) if album_id not in {None, ""} else None
+        if album_row and album_row.get("title"):
+            album = str(album_row.get("title") or "")
+            names.add(f"{safe_name(artist)} - {safe_name(album)}".casefold())
+        else:
+            names.add(f"{safe_name(artist)} - ".casefold())
+    return names
+
+
+def folder_is_protected(folder: Path, names: set[str]) -> bool:
+    label = folder.name.casefold()
+    if label in names:
+        return True
+    for name in names:
+        if name.endswith(" - ") and label.startswith(name):
+            return True
+        if label.startswith(name + " ("):
+            return True
+    return False
+
+
+def worker_holds_scan_root(worker) -> bool:
+    thread = getattr(worker, "_import_thread", None)
+    if thread is not None and thread.is_alive():
+        return True
+    if getattr(worker, "_import_armed", False):
+        return True
+    if getattr(worker, "_import_artists", None):
+        return True
+    if str(getattr(worker, "_importing_artist", "") or "").strip():
+        return True
+    step = getattr(worker, "step", None)
+    kind = str(getattr(step, "kind", "") or "")
+    album = str(getattr(step, "album", "") or "").strip()
+    if kind in _BUSY_STEPS and not album:
+        return True
+    return False
+
+
+def current_album_folder_names(worker) -> set[str]:
+    step = getattr(worker, "step", None)
+    kind = str(getattr(step, "kind", "") or "")
+    if kind not in _BUSY_STEPS:
+        return set()
+    artist = str(getattr(step, "artist", "") or "")
+    album = str(getattr(step, "album", "") or "").strip()
+    if not album:
+        return set()
+    return {f"{safe_name(artist)} - {safe_name(album)}".casefold()}
+
+
+def removal_lock_reason(worker, cfg) -> str:
+    control = getattr(worker, "control", None)
+    stopped = bool(control is not None and control.is_stopped())
+    paused = bool(control is not None and control.is_paused())
+    if not (stopped or paused):
+        return "Stop or pause downloads first."
+    step = getattr(worker, "step", None)
+    kind = str(getattr(step, "kind", "") or "")
+    if kind in _BUSY_STEPS:
+        return "Stop or pause downloads first."
+    if getattr(worker, "active_transfers", None) or getattr(worker, "manual_transfers", None):
+        return "A download is still active."
+    thread = getattr(worker, "_import_thread", None)
+    if thread is not None and thread.is_alive():
+        return "Lidarr import is still running."
+    if getattr(worker, "_import_armed", False) or getattr(worker, "_import_artists", None):
+        return "A Lidarr import is queued."
+    if str(getattr(worker, "_importing_artist", "") or "").strip():
+        return "Lidarr import is still running."
+    grabs, error = read_bridge_grabs(cfg)
+    if grabs is None:
+        return error or "Bridge database cannot be read"
+    if unfinished_grabs(grabs):
+        return "A bridge grab is still active."
+    return ""
+
+
+class _InstanceView:
+    def __init__(self, spec: dict, client: LidarrClient) -> None:
+        self.spec = spec
+        self.client = client
+        self.name = spec.get("name") or "Home"
+        self.scan_path = str(spec.get("scan_path") or "")
+        self.albums: list[dict] = []
+        self.roots: list[str] = []
+        self.tracks: dict[int, list[dict]] = {}
+        self.files: dict[int, list[dict]] = {}
+        self.manual: dict[str, list[dict] | None] = {}
+        self.queue: list[dict] = []
+        self.commands: list[dict] = []
+
+    def close(self) -> None:
+        try:
+            self.client.close()
+        except Exception:
+            pass
+
+
+def _album_artist(album: dict) -> str:
+    artist = album.get("artist") if isinstance(album.get("artist"), dict) else {}
+    return str(artist.get("artistName") or album.get("artistName") or "")
+
+
+def _album_ids_from_tags(ids: TagIds) -> set[str]:
+    return {item for item in (ids.release_ids | ids.group_ids) if item}
+
+
+def _match_album(albums: list[dict], ids: TagIds, hint_artist: str, hint_album: str) -> dict | None:
+    wanted = _album_ids_from_tags(ids)
+    hits = []
+    if wanted:
+        for album in albums:
+            group = str(album.get("foreignAlbumId") or "").casefold()
+            release = str(album.get("foreignReleaseId") or "").casefold()
+            releases = album.get("releases") if isinstance(album.get("releases"), list) else []
+            release_ids = {str(item.get("foreignReleaseId") or "").casefold() for item in releases if isinstance(item, dict)}
+            if group in wanted or release in wanted or (wanted & release_ids):
+                hits.append(album)
+        if len(hits) == 1:
+            return hits[0]
+        if len(hits) > 1:
+            return None
+    # Folder names are hints only: used to pick which album's tracks to load,
+    # never as proof that a file belongs to that album.
+    artist = (hint_artist or "").casefold()
+    title = (hint_album or "").casefold()
+    if artist and title:
+        named = [
+            album
+            for album in albums
+            if _album_artist(album).casefold() == artist and str(album.get("title") or "").casefold() == title
+        ]
+        if len(named) == 1:
+            return named[0]
+    return None
+
+
+def _folder_hint(folder: Path) -> tuple[str, str]:
+    name = folder.name
+    if " - " not in name:
+        return "", name
+    artist, album = name.split(" - ", 1)
+    if album.endswith(")") and " (" in album:
+        album = album[: album.rfind(" (")]
+    return artist.strip(), album.strip()
+
+
+def _track_by_recording(tracks: list[dict], recording_id: str) -> list[dict]:
+    wanted = recording_id.casefold()
+    return [track for track in tracks if str(track.get("foreignRecordingId") or "").casefold() == wanted]
+
+
+def _track_by_foreign_track(tracks: list[dict], track_id: str, album_id: int | None) -> list[dict]:
+    wanted = track_id.casefold()
+    found = []
+    for track in tracks:
+        if str(track.get("foreignTrackId") or "").casefold() != wanted:
+            continue
+        if album_id is not None and int(track.get("albumId") or 0) not in {0, int(album_id)}:
+            continue
+        found.append(track)
+    return found
+
+
+def _manual_for_file(rows: list[dict], path: Path, mapped_paths: list[str]) -> dict | None:
+    names = {_fold_path(path), path.name.casefold()}
+    for mapped in mapped_paths:
+        names.add(_fold_path(mapped))
+        names.add(Path(mapped.replace("\\", "/")).name.casefold())
+    hits = []
+    for row in rows:
+        raw = str(row.get("path") or row.get("relativePath") or "")
+        if not raw:
+            continue
+        folded = _fold_path(raw)
+        if folded in names or Path(raw.replace("\\", "/")).name.casefold() == path.name.casefold():
+            hits.append(row)
+    if len(hits) == 1:
+        return hits[0]
+    return None
+
+
+def _manual_track(row: dict | None) -> dict | None:
+    if not isinstance(row, dict):
+        return None
+    tracks = row.get("tracks")
+    if isinstance(tracks, list):
+        chosen = [item for item in tracks if isinstance(item, dict)]
+        if len(chosen) == 1:
+            return chosen[0]
+        return None
+    track = row.get("track")
+    return track if isinstance(track, dict) else None
+
+
+def _track_file_for(track: dict, files: list[dict]) -> dict | None:
+    nested = track.get("trackFile") if isinstance(track.get("trackFile"), dict) else None
+    file_id = track.get("trackFileId")
+    if not file_id and nested:
+        file_id = nested.get("id")
+    if nested and nested.get("id"):
+        return nested
+    try:
+        wanted = int(file_id) if file_id else None
+    except (TypeError, ValueError):
+        wanted = None
+    if wanted:
+        for item in files:
+            if int(item.get("id") or 0) == wanted:
+                return item
+    track_id = track.get("id")
+    matches = [item for item in files if item.get("trackId") == track_id or track_id in (item.get("trackIds") or [])]
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
+def _library_reachable_missing(library_path: str, complete_dir: Path) -> bool:
+    """True when the library path looks local and the file is not on disk."""
+    text = (library_path or "").strip()
+    if not text:
+        return True
+    path = Path(text)
+    try:
+        if path.exists():
+            return False
+    except OSError:
+        return True
+    # A path we can form on this OS and whose parent exists is locally reachable.
+    try:
+        parent = path.parent
+        if parent.exists():
+            return True
+    except OSError:
+        return True
+    if _is_relative_to(path, complete_dir):
+        return True
+    return False
+
+
+class CleanupScanner:
+    def __init__(
+        self,
+        cfg,
+        worker,
+        *,
+        clients: dict[str, Any] | None = None,
+        now: Callable[[], float] | None = None,
+    ) -> None:
+        self.cfg = cfg
+        self.worker = worker
+        self._clients = clients
+        self._now = now or time.time
+
+    def scan(
+        self,
+        *,
+        on_progress: Callable[[int, int, str], None] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
+    ) -> ScanResult:
+        started = self._now()
+        root = Path(self.cfg.complete_dir)
+        result = ScanResult(started_at=started, root=root)
+        views: list[_InstanceView] = []
+        try:
+            views = self._open_instances()
+            refuse = self._preflight(views, root)
+            if refuse:
+                result.error = refuse
+                return result
+            grabs, bridge_error = read_bridge_grabs(self.cfg)
+            if grabs is None:
+                result.error = bridge_error or "Bridge database cannot be read"
+                return result
+            protect_all = worker_holds_scan_root(self.worker)
+            protected = protected_folder_names(self.worker.store)
+            protected |= current_album_folder_names(self.worker)
+            protected |= self._queue_folder_names(views, root)
+            protected |= self._bridge_folder_names(grabs, root)
+            files = self._walk(root)
+            total = max(1, len(files))
+            audio_by_folder: dict[Path, list[Path]] = {}
+            for path in files:
+                audio_by_folder.setdefault(path.parent, [])
+                if path.suffix.lower() in AUDIO_EXT:
+                    audio_by_folder[path.parent].append(path)
+            judged: dict[Path, CleanupItem] = {}
+            for index, path in enumerate(files, start=1):
+                if should_cancel is not None and should_cancel():
+                    result.cancelled = True
+                    result.error = "Scan cancelled"
+                    return result
+                if on_progress is not None:
+                    on_progress(index, total, path.name)
+                if path.suffix.lower() not in AUDIO_EXT:
+                    continue
+                judged[path] = self._judge_audio(
+                    path,
+                    root,
+                    views,
+                    protect_all=protect_all,
+                    protected=protected,
+                )
+            items: list[CleanupItem] = []
+            folders = sorted({path.parent for path in files}, key=lambda item: str(item).casefold())
+            for folder in folders:
+                audio_items = [judged[path] for path in audio_by_folder.get(folder, []) if path in judged]
+                all_audio_matched = bool(audio_items) and all(item.candidate for item in audio_items)
+                for item in audio_items:
+                    items.append(item)
+                for path in files:
+                    if path.parent != folder or path.suffix.lower() in AUDIO_EXT:
+                        continue
+                    items.append(
+                        self._judge_sidecar(
+                            path,
+                            root,
+                            eligible=all_audio_matched and not protect_all and not folder_is_protected(folder, protected),
+                        )
+                    )
+            result.items = items
+            result.reclaimable = sum(item.size for item in items if item.candidate)
+            return result
+        except LidarrUnreachable:
+            result.error = "Lidarr unreachable"
+            return result
+        except CleanupError as exc:
+            result.error = str(exc)
+            return result
+        except Exception as exc:
+            log.exception("Cleanup scan failed")
+            result.error = str(exc) or "Cleanup scan failed"
+            return result
+        finally:
+            if self._clients is None:
+                for view in views:
+                    view.close()
+
+    def _open_instances(self) -> list[_InstanceView]:
+        views = []
+        for spec in lidarr_instances_from(self.cfg):
+            if self._clients is not None:
+                client = self._clients.get(spec["name"]) or self._clients.get(spec["url"])
+                if client is None:
+                    raise CleanupError("Lidarr unreachable")
+            else:
+                client = LidarrClient(spec["url"], spec["api_key"])
+            views.append(_InstanceView(spec, client))
+        if not views:
+            raise CleanupError("No Lidarr instance is configured")
+        return views
+
+    def _preflight(self, views: list[_InstanceView], root: Path) -> str:
+        if not root.is_dir():
+            return "The complete folder is missing."
+        for view in views:
+            try:
+                view.client.ping()
+            except Exception:
+                return "Lidarr unreachable"
+            try:
+                roots = view.client.root_folders()
+            except Exception:
+                return "Could not read Lidarr root folders."
+            if not isinstance(roots, list):
+                return "Could not read Lidarr root folders."
+            view.roots = [str(item.get("path") or "") for item in roots if isinstance(item, dict)]
+            for folder in view.roots:
+                if folder and _overlap(root, Path(folder)):
+                    return "The complete folder overlaps a Lidarr root folder."
+            try:
+                albums = view.client.albums()
+            except Exception:
+                return "Lidarr unreachable"
+            view.albums = albums if isinstance(albums, list) else []
+            try:
+                view.queue = view.client.queue_records()
+                view.commands = view.client.commands()
+            except Exception:
+                return "Lidarr unreachable"
+            if any(str(cmd.get("status") or "").casefold() in {"queued", "started", "running"} for cmd in view.commands if isinstance(cmd, dict)):
+                # Running commands protect the scan root; handled as protect_all via names of every folder.
+                pass
+        return ""
+
+    def _queue_folder_names(self, views: list[_InstanceView], root: Path) -> set[str]:
+        names: set[str] = set()
+        remote = str(getattr(self.cfg, "bridge_remote_path", "") or "")
+        for view in views:
+            running = any(
+                str(cmd.get("status") or "").casefold() in {"queued", "started", "running"}
+                for cmd in view.commands
+                if isinstance(cmd, dict)
+            )
+            if running:
+                try:
+                    for child in root.iterdir():
+                        if child.is_dir():
+                            names.add(child.name.casefold())
+                            if child.name.casefold() == "review":
+                                for nested in child.iterdir():
+                                    if nested.is_dir():
+                                        names.add(nested.name.casefold())
+                except OSError:
+                    pass
+            for record in view.queue:
+                for key in ("outputPath", "downloadFolder", "path", "folder"):
+                    mapped = reverse_map(str(record.get(key) or ""), root, view.scan_path) or reverse_map(
+                        str(record.get(key) or ""), root, remote
+                    )
+                    if mapped is None:
+                        continue
+                    folder = mapped if mapped.is_dir() else mapped.parent
+                    names.add(folder.name.casefold())
+        return names
+
+    def _bridge_folder_names(self, grabs: list[dict], root: Path) -> set[str]:
+        names: set[str] = set()
+        remote = str(getattr(self.cfg, "bridge_remote_path", "") or "")
+        for grab in unfinished_grabs(grabs):
+            mapped = reverse_map(str(grab.get("content_path") or ""), root, remote)
+            if mapped is None:
+                mapped = reverse_map(str(grab.get("save_path") or ""), root, remote)
+            if mapped is None:
+                continue
+            folder = mapped if mapped.suffix == "" else mapped.parent
+            names.add(folder.name.casefold())
+        return names
+
+    def _walk(self, root: Path) -> list[Path]:
+        found: list[Path] = []
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            current = Path(dirpath)
+            kept_dirs = []
+            for name in dirnames:
+                child = current / name
+                if child.is_symlink():
+                    continue
+                kept_dirs.append(name)
+            dirnames[:] = kept_dirs
+            for name in filenames:
+                path = current / name
+                if path.is_symlink():
+                    continue
+                if not contained_in_root(root, path) and path.parent != root:
+                    if not _is_relative_to(path, root):
+                        continue
+                suffix = path.suffix.lower()
+                if suffix in AUDIO_EXT or suffix in SIDECAR_EXT:
+                    found.append(path)
+        found.sort(key=lambda item: str(item).casefold())
+        return found
+
+    def _group_for(self, path: Path, root: Path) -> str:
+        try:
+            rel = path.resolve().relative_to(root.resolve())
+        except (ValueError, OSError):
+            rel = Path(path.name)
+        if rel.parts and rel.parts[0].casefold() == "review":
+            return "review"
+        return "leftover"
+
+    def _mapped_folders(self, folder: Path, view: _InstanceView) -> list[str]:
+        complete = Path(self.cfg.complete_dir)
+        mapped = []
+        scan = map_under(folder, complete, view.scan_path)
+        mapped.append(scan)
+        remote = str(getattr(self.cfg, "bridge_remote_path", "") or "")
+        if remote:
+            mapped.append(map_under(folder, complete, remote))
+        mapped.append(str(folder))
+        # unique, preserve order
+        seen = set()
+        out = []
+        for item in mapped:
+            key = item.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(item)
+        return out
+
+    def _manualimport(self, view: _InstanceView, folder: Path) -> list[dict] | None:
+        key = str(folder)
+        if key in view.manual:
+            return view.manual[key]
+        last_error = False
+        for mapped in self._mapped_folders(folder, view):
+            try:
+                rows = view.client.manual_import(mapped)
+            except Exception:
+                last_error = True
+                continue
+            if isinstance(rows, list) and rows:
+                view.manual[key] = rows
+                return rows
+            if isinstance(rows, list) and not rows:
+                view.manual[key] = []
+                # try next mapping
+                continue
+        if last_error and key not in view.manual:
+            view.manual[key] = None
+            return None
+        view.manual.setdefault(key, [])
+        return view.manual[key]
+
+    def _instance_sees_folder(self, view: _InstanceView, folder: Path) -> bool | None:
+        """True/False when sure. None when uncertain (fail closed: treat as seeing)."""
+        complete = Path(self.cfg.complete_dir)
+        scan = (view.scan_path or "").strip()
+        if not scan:
+            return None
+        mapped_root = map_under(complete, complete, scan)
+        if _paths_equal(scan, complete) or _fold_path(scan) == _fold_path(mapped_root) or _fold_path(scan) == _fold_path(complete):
+            return True
+        # scan_path is Lidarr's view of this complete folder
+        if _overlap(Path(scan), complete):
+            return True
+        local_scan = Path(scan)
+        try:
+            if local_scan.exists() and local_scan.resolve() != complete.resolve():
+                return False
+        except OSError:
+            return None
+        return True
+
+    def _load_album(self, view: _InstanceView, album_id: int) -> tuple[list[dict], list[dict]] | None:
+        if album_id not in view.tracks:
+            try:
+                view.tracks[album_id] = view.client.tracks_for_album(album_id)
+            except Exception:
+                return None
+        if album_id not in view.files:
+            try:
+                view.files[album_id] = view.client.track_files_for_album(album_id)
+            except Exception:
+                return None
+        return view.tracks[album_id], view.files[album_id]
+
+    def _judge_audio(
+        self,
+        path: Path,
+        root: Path,
+        views: list[_InstanceView],
+        *,
+        protect_all: bool,
+        protected: set[str],
+    ) -> CleanupItem:
+        group = self._group_for(path, root)
+        stat = file_stat(path)
+        item = CleanupItem(
+            path=path,
+            folder=path.parent,
+            group=group,
+            kind="audio",
+            candidate=False,
+            checked=False,
+            size=stat.size if stat else 0,
+            stat=stat,
+            reason="Kept",
+        )
+        if protect_all or folder_is_protected(path.parent, protected):
+            item.reason = "Active work"
+            return item
+        if recently_written(path, now=self._now()):
+            item.reason = "Written recently"
+            return item
+        if not contained_in_root(root, path) and not _is_relative_to(path, root):
+            item.reason = "Outside the complete folder"
+            return item
+        tags = read_tag_ids(path)
+        if tags.disagree:
+            item.reason = "MusicBrainz ids disagree"
+            return item
+        votes = []
+        seeing = 0
+        for view in views:
+            sees = self._instance_sees_folder(view, path.parent)
+            if sees is False:
+                continue
+            seeing += 1
+            verdict = self._instance_verdict(view, path, tags)
+            if verdict is None:
+                item.reason = "Lidarr did not confirm this file"
+                return item
+            votes.append(verdict)
+        if seeing == 0 or not votes:
+            item.reason = "No Lidarr instance confirmed this file"
+            return item
+        if not all(vote["ok"] for vote in votes):
+            item.reason = votes[0].get("reason") or "Kept"
+            first = votes[0]
+            item.artist = first.get("artist") or ""
+            item.album = first.get("album") or ""
+            item.quality = first.get("quality") or ""
+            return item
+        artists = {vote.get("artist") or "" for vote in votes}
+        albums = {vote.get("album") or "" for vote in votes}
+        item.candidate = True
+        item.checked = group != "review"
+        item.artist = next(iter(artists)) if len(artists) == 1 else " / ".join(sorted(artists))
+        item.album = next(iter(albums)) if len(albums) == 1 else " / ".join(sorted(albums))
+        item.reason = votes[0].get("reason") or "Imported"
+        item.quality = votes[0].get("quality") or ""
+        item.album_ids = {vote["instance"]: vote["album_id"] for vote in votes}
+        item.library_paths = {vote["instance"]: vote["library_path"] for vote in votes}
+        item.track_ids = {vote["instance"]: vote["track_id"] for vote in votes}
+        return item
+
+    def _instance_verdict(self, view: _InstanceView, path: Path, tags: TagIds) -> dict | None:
+        hint_artist, hint_album = _folder_hint(path.parent if path.parent.name.casefold() != "review" else path.parent)
+        if path.parent.parent.name.casefold() == "review":
+            hint_artist, hint_album = _folder_hint(path.parent)
+        album = _match_album(view.albums, tags, hint_artist, hint_album)
+        manual_rows = self._manualimport(view, path.parent)
+        if manual_rows is None:
+            return None
+        mapped = self._mapped_folders(path.parent, view)
+        mapped_files = [str(Path(folder) / path.name) if not folder.endswith(path.name) else folder for folder in mapped]
+        mapped_files.extend(mapped)
+        manual_row = _manual_for_file(manual_rows, path, mapped_files) if manual_rows else None
+        manual_track = _manual_track(manual_row)
+        if album is None and isinstance(manual_row, dict):
+            album_id = manual_row.get("albumId") or (manual_row.get("album") or {}).get("id") if isinstance(manual_row.get("album"), dict) else manual_row.get("albumId")
+            try:
+                album_id = int(album_id) if album_id else None
+            except (TypeError, ValueError):
+                album_id = None
+            if album_id:
+                album = next((row for row in view.albums if int(row.get("id") or 0) == album_id), None)
+        if album is None:
+            return {"ok": False, "reason": "No matching album", "instance": view.name}
+        try:
+            album_id = int(album.get("id"))
+        except (TypeError, ValueError):
+            return None
+        loaded = self._load_album(view, album_id)
+        if loaded is None:
+            return None
+        tracks, files = loaded
+        tag_track = None
+        recording = next(iter(tags.recording_ids), "")
+        release_track = next(iter(tags.track_ids), "")
+        if recording:
+            hits = _track_by_recording(tracks, recording)
+            if len(hits) == 1:
+                tag_track = hits[0]
+            elif len(hits) > 1:
+                return {"ok": False, "reason": "Ambiguous MusicBrainz match", "instance": view.name}
+        if tag_track is None and (release_track or recording):
+            fallback = release_track or recording
+            hits = _track_by_foreign_track(tracks, fallback, album_id)
+            if recording and not hits:
+                hits = _track_by_foreign_track(tracks, recording, album_id)
+            if len(hits) == 1:
+                tag_track = hits[0]
+            elif len(hits) > 1:
+                return {"ok": False, "reason": "Ambiguous MusicBrainz match", "instance": view.name}
+        chosen = None
+        reason = ""
+        if tag_track is not None and manual_track is not None:
+            tag_id = int(tag_track.get("id") or 0)
+            man_id = int(manual_track.get("id") or 0)
+            if tag_id and man_id and tag_id != man_id:
+                return {"ok": False, "reason": "Tags and Lidarr import disagree", "instance": view.name}
+            chosen = tag_track
+            reason = "MusicBrainz tags and Lidarr import"
+        elif tag_track is not None:
+            chosen = tag_track
+            reason = "MusicBrainz tags"
+        elif manual_track is not None:
+            chosen = next((track for track in tracks if int(track.get("id") or 0) == int(manual_track.get("id") or 0)), manual_track)
+            reason = "Lidarr manual import"
+        else:
+            return {"ok": False, "reason": "Unmatched track", "instance": view.name}
+        if not chosen.get("hasFile"):
+            return {"ok": False, "reason": "Lidarr track has no file", "instance": view.name, "artist": _album_artist(album), "album": album.get("title") or ""}
+        track_file = _track_file_for(chosen, files)
+        if not isinstance(track_file, dict) or not track_file.get("id"):
+            return {"ok": False, "reason": "Lidarr track file is missing", "instance": view.name}
+        library_path = str(track_file.get("path") or "")
+        if not library_path:
+            return {"ok": False, "reason": "Lidarr track file is missing", "instance": view.name}
+        if _paths_equal(library_path, path):
+            return {"ok": False, "reason": "Library file is this leftover", "instance": view.name}
+        if _library_reachable_missing(library_path, Path(self.cfg.complete_dir)):
+            # If the path exists, reachable_missing is False. If parent exists and file does not, keep.
+            try:
+                lib = Path(library_path)
+                if lib.parent.exists() and not lib.exists():
+                    return {"ok": False, "reason": "Library file is missing", "instance": view.name}
+            except OSError:
+                return {"ok": False, "reason": "Library file is missing", "instance": view.name}
+        keep, quality = quality_keeps_leftover(path, track_file)
+        artist = _album_artist(album)
+        title = str(album.get("title") or "")
+        if keep:
+            left_rank, _ = leftover_quality_rank(path)
+            lib_rank, _ = library_quality_rank(track_file)
+            why = "Higher quality leftover" if left_rank and lib_rank and left_rank > lib_rank else "Quality could not be compared"
+            return {
+                "ok": False,
+                "reason": why,
+                "instance": view.name,
+                "artist": artist,
+                "album": title,
+                "quality": quality,
+            }
+        return {
+            "ok": True,
+            "reason": reason,
+            "instance": view.name,
+            "artist": artist,
+            "album": title,
+            "quality": quality,
+            "album_id": album_id,
+            "library_path": library_path,
+            "track_id": int(chosen.get("id") or 0),
+        }
+
+    def _judge_sidecar(self, path: Path, root: Path, *, eligible: bool) -> CleanupItem:
+        stat = file_stat(path)
+        group = self._group_for(path, root)
+        recent = recently_written(path, now=self._now())
+        candidate = bool(eligible) and not recent
+        return CleanupItem(
+            path=path,
+            folder=path.parent,
+            group=group,
+            kind="sidecar",
+            candidate=candidate,
+            checked=False,
+            reason="Sidecar" if candidate else ("Written recently" if recent else "Sidecar kept"),
+            size=stat.size if stat else 0,
+            stat=stat,
+        )
+
+
+def prune_empty_folders(root: Path) -> int:
+    """Remove empty subfolders inside complete_dir. Leaves complete_dir and Review."""
+    root = Path(root)
+    removed = 0
+    if not root.is_dir():
+        return 0
+    for dirpath, dirnames, filenames in os.walk(root, topdown=False, followlinks=False):
+        current = Path(dirpath)
+        if current == root:
+            continue
+        if current.name.casefold() == "review" and current.parent == root:
+            continue
+        if not contained_in_root(root, current) and current.parent != root:
+            if not _is_relative_to(current, root):
+                continue
+        try:
+            if current.is_symlink():
+                continue
+            next(current.iterdir())
+        except StopIteration:
+            try:
+                current.rmdir()
+                removed += 1
+            except OSError:
+                pass
+        except OSError:
+            pass
+    return removed
+
+
+def _stat_changed(path: Path, previous: FileStat | None) -> bool:
+    current = file_stat(path)
+    if current is None or previous is None:
+        return True
+    return current.size != previous.size or current.mtime != previous.mtime or current.ctime != previous.ctime
+
+
+def remove_selected(
+    cfg,
+    worker,
+    scan: ScanResult,
+    selected: list[Path],
+    *,
+    clients: dict[str, Any] | None = None,
+    recycler: Callable[[Path, Path], None] | None = None,
+    now: Callable[[], float] | None = None,
+) -> RemovalResult:
+    clock = now or time.time
+    result = RemovalResult()
+    if scan.expired(clock()):
+        result.error = "Scan results expired. Scan again before removing files."
+        return result
+    lock = removal_lock_reason(worker, cfg)
+    if lock:
+        result.error = lock
+        return result
+    root = Path(cfg.complete_dir)
+    wanted = {Path(path) for path in selected}
+    items = [item for item in scan.items if item.path in wanted and item.candidate]
+    if not items:
+        result.error = "No selected files can be removed."
+        return result
+    try:
+        recycle_precheck(root, [item.path for item in items])
+    except RecycleError:
+        result.error = RECYCLE_UNAVAILABLE
+        return result
+    send = recycler or recycle_file
+    scanner = CleanupScanner(cfg, worker, clients=clients, now=clock)
+    views: list[_InstanceView] = []
+    cache_started = clock()
+    try:
+        views = scanner._open_instances()
+        refuse = scanner._preflight(views, root)
+        if refuse:
+            result.error = refuse
+            result.stopped = True
+            return result
+        grabs, bridge_error = read_bridge_grabs(cfg)
+        if grabs is None:
+            result.error = bridge_error or "Bridge database cannot be read"
+            result.stopped = True
+            return result
+        for item in items:
+            if clock() - cache_started > REMOVAL_CACHE_SECONDS:
+                for view in views:
+                    view.tracks.clear()
+                    view.files.clear()
+                    view.manual.clear()
+                    view.queue = []
+                    view.commands = []
+                refuse = scanner._preflight(views, root)
+                if refuse:
+                    result.error = refuse
+                    result.stopped = True
+                    break
+                cache_started = clock()
+            lock = removal_lock_reason(worker, cfg)
+            if lock:
+                result.error = lock
+                result.stopped = True
+                break
+            if not item.path.exists():
+                result.skipped.append((item.path, "File is gone"))
+                continue
+            if _stat_changed(item.path, item.stat):
+                result.skipped.append((item.path, "File changed since the scan"))
+                continue
+            if recently_written(item.path, now=clock()):
+                result.skipped.append((item.path, "Written recently"))
+                continue
+            if not contained_in_root(root, item.path):
+                result.skipped.append((item.path, "Outside the complete folder"))
+                continue
+            protect_all = worker_holds_scan_root(worker)
+            protected = protected_folder_names(worker.store)
+            protected |= current_album_folder_names(worker)
+            protected |= scanner._queue_folder_names(views, root)
+            protected |= scanner._bridge_folder_names(grabs, root)
+            if protect_all or folder_is_protected(item.folder, protected):
+                result.skipped.append((item.path, "Active work"))
+                continue
+            if item.kind == "audio":
+                tags = read_tag_ids(item.path)
+                changed = False
+                for view in views:
+                    sees = scanner._instance_sees_folder(view, item.folder)
+                    if sees is False:
+                        continue
+                    album_id = item.album_ids.get(view.name)
+                    if album_id:
+                        view.tracks.pop(album_id, None)
+                        view.files.pop(album_id, None)
+                    view.manual.pop(str(item.folder), None)
+                    verdict = scanner._instance_verdict(view, item.path, tags)
+                    if verdict is None:
+                        result.error = "Lidarr unreachable"
+                        result.stopped = True
+                        changed = True
+                        break
+                    if not verdict.get("ok"):
+                        result.skipped.append((item.path, "Lidarr evidence changed"))
+                        changed = True
+                        break
+                    library = str(verdict.get("library_path") or "")
+                    previous = item.library_paths.get(view.name) or ""
+                    if previous and library and not _paths_equal(previous, library):
+                        result.skipped.append((item.path, "Lidarr evidence changed"))
+                        changed = True
+                        break
+                    if library:
+                        lib = Path(library)
+                        try:
+                            if lib.parent.exists() and not lib.exists():
+                                result.skipped.append((item.path, "Library file is missing"))
+                                changed = True
+                                break
+                        except OSError:
+                            result.skipped.append((item.path, "Library file is missing"))
+                            changed = True
+                            break
+                if result.stopped:
+                    break
+                if changed:
+                    continue
+            try:
+                send(item.path, root)
+            except RecycleError as exc:
+                result.error = str(exc) or RECYCLE_UNAVAILABLE
+                result.stopped = True
+                break
+            except Exception:
+                log.exception("Could not recycle %s", item.path)
+                result.error = RECYCLE_UNAVAILABLE
+                result.stopped = True
+                break
+            result.recycled.append(item.path)
+        prune_empty_folders(root)
+        return result
+    except LidarrUnreachable:
+        result.error = "Lidarr unreachable"
+        result.stopped = True
+        return result
+    finally:
+        if clients is None:
+            for view in views:
+                view.close()
