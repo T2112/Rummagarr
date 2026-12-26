@@ -18,6 +18,7 @@ from updater import (
     check_for_update,
     download_verified,
     installer_launch_args,
+    log_update_decision,
     is_github_download_url,
     is_newer,
     load_skipped_update,
@@ -715,7 +716,7 @@ def test_notes_say_older_installs_still_run_the_old_updater():
     assert "github.com" in section
     assert "started again" in section
     assert "already published" in section
-    assert (Path(__file__).resolve().parents[1] / "VERSION").read_text(encoding="utf-8").strip() == "1.21.0"
+    assert (Path(__file__).resolve().parents[1] / "VERSION").read_text(encoding="utf-8").strip() == "1.21.3"
 
 
 def test_installer_launch_is_a_silent_upgrade(tmp_path):
@@ -723,7 +724,57 @@ def test_installer_launch_is_a_silent_upgrade(tmp_path):
     assert args[0].endswith("LidarrSoulseek-Setup-1.5.0.exe")
     assert "/VERYSILENT" in args
     assert "/CLOSEAPPLICATIONS" in args
+    assert "/FORCECLOSEAPPLICATIONS" in args
+    assert "/NORESTARTAPPLICATIONS" in args
     assert "/NORESTART" in args
+
+
+def test_update_check_logs_the_decision(caplog):
+    import logging
+
+    caplog.set_level(logging.INFO, logger="rummagarr.updater")
+
+    def published(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_payload("v1.6.0"))
+
+    with httpx.Client(transport=httpx.MockTransport(published)) as client:
+        newer = check_for_update("1.4.0", client=client, installed=False)
+    assert newer.newer
+    assert any(
+        record.message == "Update check: current 1.4.0, latest 1.6.0, update available"
+        for record in caplog.records
+    )
+
+    caplog.clear()
+
+    def same(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_payload("v1.4.0"))
+
+    with httpx.Client(transport=httpx.MockTransport(same)) as client:
+        current = check_for_update("1.4.0", client=client, installed=False)
+    assert not current.newer
+    assert any(
+        record.message == "Update check: current 1.4.0, latest 1.4.0, up to date"
+        for record in caplog.records
+    )
+
+    caplog.clear()
+
+    def offline(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("offline")
+
+    with httpx.Client(transport=httpx.MockTransport(offline)) as client:
+        failed = check_for_update("1.4.0", client=client, url="https://example.test/latest")
+    assert failed.latest is None
+    assert failed.error
+    assert any(
+        record.message
+        == "Update check: current 1.4.0, latest none, check failed: Could not reach GitHub to check for updates."
+        for record in caplog.records
+    )
+    logged = log_update_decision(UpdateStatus(current="1.2.0", error="boom"))
+    assert logged is None
+    assert any("current 1.2.0, latest none, check failed: boom" in record.message for record in caplog.records)
 
 
 def test_wait_for_worker_stop_lets_the_thread_finish():

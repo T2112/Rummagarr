@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import queue
 import re
 import shutil
 import threading
 import time
+from concurrent.futures import Executor, Future
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -292,6 +295,112 @@ _SEARCH_SEND_TIMEOUT = 20.0
 _FREE_SLOT_GRACE = 3.0
 _DOWNLOAD_ATTEMPTS = 3
 _COMMAND_FAILED = {"failed", "aborted", "cancelled", "canceled", "timeout"}
+
+
+class ShareScanExecutor(Executor):
+    """Run share scans on daemon threads the interpreter does not join.
+
+    ``ThreadPoolExecutor`` records each worker in a private map, and CPython
+    joins that map during shutdown even when the threads are daemons and
+    ``shutdown(wait=False)`` was used. A directory walk already in progress
+    then holds the process past the update helper's 60 second wait. This pool
+    owns its queue. ``shutdown`` returns immediately, including when aioslsk
+    calls it with the default ``wait=True``.
+    """
+
+    def __init__(self, max_workers: int | None = None) -> None:
+        workers = max_workers or min(32, (os.cpu_count() or 1) + 4)
+        self._max_workers = max(1, int(workers))
+        self._queue: queue.Queue = queue.Queue()
+        self._lock = threading.Lock()
+        self._threads: list[threading.Thread] = []
+        self._shutdown = False
+
+    def submit(self, fn, /, *args, **kwargs):
+        future: Future = Future()
+        with self._lock:
+            if self._shutdown:
+                future.set_exception(RuntimeError("share scan has stopped"))
+                return future
+            self._start_worker()
+            # Queue before releasing the lock. A shutdown that lands after the
+            # check and before the put would leave this Future pending forever.
+            self._queue.put((future, fn, args, kwargs))
+        return future
+
+    def _start_worker(self) -> None:
+        self._threads = [thread for thread in self._threads if thread.is_alive()]
+        if len(self._threads) >= self._max_workers:
+            return
+        thread = threading.Thread(
+            target=self._worker,
+            name=f"rummagarr-share-{len(self._threads)}",
+            daemon=True,
+        )
+        thread.start()
+        self._threads.append(thread)
+
+    def _worker(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            future, fn, args, kwargs = item
+            if not future.set_running_or_notify_cancel():
+                continue
+            try:
+                result = fn(*args, **kwargs)
+            except Exception as exc:
+                future.set_exception(exc)
+            else:
+                future.set_result(result)
+
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        # wait is ignored. aioslsk SharesManager.stop calls shutdown() and would
+        # otherwise block until a scan of a large library finishes.
+        del wait
+        with self._lock:
+            already = self._shutdown
+            self._shutdown = True
+            workers = list(self._threads)
+            pending: list[Future] = []
+            if cancel_futures:
+                while True:
+                    try:
+                        item = self._queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if item is not None:
+                        pending.append(item[0])
+            if not already:
+                for _thread in workers:
+                    self._queue.put(None)
+        for future in pending:
+            future.cancel()
+
+
+def share_scan_executor() -> ShareScanExecutor:
+    """A new scan pool. aioslsk calls this once when the client starts."""
+    return ShareScanExecutor()
+
+
+def release_share_executor(client) -> None:
+    """Ask the share-scan pool to stop without waiting for the current scan.
+
+    The pool stays on the client. ``executor_factory`` is how aioslsk is given
+    this pool, and its ``stop`` calls ``shutdown()`` again. That second call
+    returns immediately.
+    """
+    shares = getattr(client, "shares", None)
+    executor = getattr(shares, "executor", None) if shares is not None else None
+    if executor is None:
+        return
+    try:
+        executor.shutdown(wait=False, cancel_futures=True)
+    except TypeError:
+        executor.shutdown(wait=False)
+    except Exception:
+        log.exception("Could not release the share scan")
 
 
 def install_responsive_share_scan(client) -> None:
@@ -584,6 +693,80 @@ def cleanup_transfer_files(transfers, download_root: Path) -> int:
     return removed
 
 
+_FINISHED_DOWNLOAD = frozenset({"COMPLETE", "FAILED", "ABORTED"})
+
+
+async def stop_download(client, transfer, *, for_update: bool = False) -> None:
+    """Stop one download. A transfer that is already finished counts as stopped.
+
+    aioslsk raises InvalidStateError when the transfer is not in a state it can
+    abort. That is a stop. The library's own log line for that error is left
+    alone. An update shutdown does not log ``Could not abort <file>``.
+    """
+    if client is None or state_name(transfer) in _FINISHED_DOWNLOAD:
+        return
+    filename = transfer_filename(transfer)
+    try:
+        await abort_transfer(client, transfer)
+    except Exception as exc:
+        if type(exc).__name__ == "InvalidStateError":
+            log.info("Stopped %s", filename)
+            return
+        if for_update:
+            log.info("Stopped %s before the update (%s)", filename, type(exc).__name__)
+            return
+        log.exception("Could not abort %s", filename)
+        return
+    log.info("Stopped %s", filename)
+
+
+def settle_incomplete_downloads(transfers, download_root: Path, *, clean: bool) -> tuple[int, int]:
+    """After a deliberate stop, delete partial files or leave them to resume.
+
+    ``clean`` follows Clean up failed downloads. A file that is still open is
+    left in place so the next run can resume it. Completed files are kept.
+    Returns ``(removed, left)``.
+    """
+    root = Path(download_root)
+    removed = 0
+    left = 0
+    seen: set[Path] = set()
+    for transfer in transfers:
+        if state_name(transfer) == "COMPLETE":
+            continue
+        path = transfer_local_path(transfer)
+        if path is None:
+            continue
+        try:
+            marker = path.resolve()
+        except OSError:
+            marker = path
+        if marker in seen:
+            continue
+        seen.add(marker)
+        if not clean:
+            left += 1
+            log.info("Left incomplete file %s so the download can resume", path)
+            continue
+        try:
+            if not path.is_file():
+                continue
+            path.unlink()
+            removed += 1
+            log.info("Cleaned incomplete file %s", path)
+            prune_empty_dirs(path.parent, root)
+        except OSError:
+            left += 1
+            log.info("Left incomplete file %s so the download can resume", path)
+    if removed or left:
+        log.info(
+            "Incomplete downloads before the update: %s cleaned, %s left to resume",
+            removed,
+            left,
+        )
+    return removed, left
+
+
 def sweep_incomplete(download_root: Path, max_age_hours: float, keep: set[Path] | None = None) -> int:
     if max_age_hours <= 0 or not download_root.exists():
         return 0
@@ -694,6 +877,8 @@ class Worker:
         self.cancel_requested = False
         self._ui = None
         self.control = WorkerControl()
+        self._update_stop = False
+        self._update_transfers: list = []
         self.catalog = WantedCatalog()
         self.current_key: str | None = None
         self._active_keys: set[str] = set()
@@ -1765,16 +1950,88 @@ class Worker:
             status,
         )
 
+    def _remember_update_transfers(self, transfers) -> None:
+        seen = {id(item) for item in self._update_transfers}
+        for transfer in transfers or []:
+            marker = id(transfer)
+            if marker in seen:
+                continue
+            self._update_transfers.append(transfer)
+            seen.add(marker)
+
+    async def _stop_download(self, transfer) -> None:
+        await stop_download(self.client, transfer, for_update=self._update_stop)
+        if self._update_stop:
+            self._remember_update_transfers([transfer])
+
+    async def _stop_open_downloads(self) -> None:
+        seen: set[int] = set()
+        for transfer in list(self.active_transfers) + list(self.manual_transfers):
+            marker = id(transfer)
+            if marker in seen:
+                continue
+            seen.add(marker)
+            await self._stop_download(transfer)
+
+    def stop_downloads_for_update(self, timeout: float = 15.0) -> None:
+        """Stop active downloads, then let the worker thread exit.
+
+        The flag is set before the transfers are stopped so a download that
+        ends here is not treated as a failed grab and is not blocklisted.
+        Partial files are settled after the Soulseek client has closed.
+        """
+        self._update_stop = True
+        self.control.stop()
+        log.info("Stopping active downloads before the update")
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            self._remember_update_transfers(list(self.active_transfers) + list(self.manual_transfers))
+            return
+        future = asyncio.run_coroutine_threadsafe(self._stop_open_downloads(), loop)
+        try:
+            future.result(timeout=timeout)
+        except Exception as exc:
+            log.info(
+                "Active downloads did not all stop before the update (%s). Incomplete files are left so they can resume.",
+                type(exc).__name__,
+            )
+
+    def settle_update_downloads(self) -> None:
+        """Delete partial files, or leave them, after the worker has exited."""
+        if not self._update_stop:
+            return
+        transfers = []
+        seen: set[int] = set()
+        for transfer in list(self._update_transfers) + list(self.active_transfers) + list(self.manual_transfers):
+            marker = id(transfer)
+            if marker in seen:
+                continue
+            seen.add(marker)
+            transfers.append(transfer)
+        settle_incomplete_downloads(
+            transfers,
+            self.cfg.download_dir,
+            clean=bool(self.cfg.clean_incomplete_on_fail),
+        )
+
+    def clear_update_stop(self) -> None:
+        """Drop the update-stop flag so this same worker can download again.
+
+        A failed recheck or a helper that does not start calls Start on this
+        worker. Leaving the flag set makes later albums halt as a stop and
+        skip Lidarr import.
+        """
+        self._update_stop = False
+        self._update_transfers = []
+
     async def _abandon_transfers(self, transfers) -> None:
         if self.client:
             for transfer in list(transfers):
-                try:
-                    await abort_transfer(self.client, transfer)
-                    log.info("Stopped %s", transfer_filename(transfer))
-                except Exception:
-                    log.exception("Could not abort %s", transfer_filename(transfer))
-        if transfers:
+                await self._stop_download(transfer)
+        if transfers and not self._update_stop:
             self.discard_failed_downloads(list(transfers))
+        elif self._update_stop:
+            self._remember_update_transfers(transfers)
         self.active_transfers = []
         self.cancel_requested = False
 
@@ -2035,10 +2292,15 @@ class Worker:
         if not self.client:
             return
         for transfer in targets:
+            if state_name(transfer) in _FINISHED_DOWNLOAD:
+                continue
             try:
                 await abort_transfer(self.client, transfer)
                 log.info("Cancelled %s", transfer_filename(transfer))
-            except Exception:
+            except Exception as exc:
+                if type(exc).__name__ == "InvalidStateError":
+                    log.info("Cancelled %s", transfer_filename(transfer))
+                    continue
                 log.exception("Could not abort %s", transfer_filename(transfer))
 
     def soulseek_logged_in(self) -> bool:
@@ -2112,7 +2374,10 @@ class Worker:
         self._loop_beat = time.monotonic()
 
     async def start_soulseek(self) -> None:
-        self.client = SoulSeekClient(build_slsk_settings(self.cfg))
+        self.client = SoulSeekClient(
+            build_slsk_settings(self.cfg),
+            executor_factory=share_scan_executor,
+        )
         # Install before login. The server reader starts at the end of login and
         # can deliver distributed searches before this function continues.
         install_responsive_share_scan(self.client)
@@ -2190,13 +2455,23 @@ class Worker:
         for task in pending:
             task.cancel()
         if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+            _done, still = await asyncio.wait(pending, timeout=2)
+            for task in still:
+                log.info("Left %s running so the app can exit", task.get_name() or "a Soulseek task")
         self._share_task = None
         self._housekeeping_task = None
-        if self.client:
-            cancel_share_queries(self.client)
-            await self.client.stop()
-            self.client = None
+        client = self.client
+        self.client = None
+        if client is None:
+            return
+        release_share_executor(client)
+        cancel_share_queries(client)
+        try:
+            await asyncio.wait_for(client.stop(), timeout=10)
+        except asyncio.TimeoutError:
+            log.warning("Soulseek did not finish stopping within 10s. The app will exit anyway.")
+        except Exception:
+            log.exception("Error while stopping Soulseek")
 
     async def run_forever(self, *, autostart: bool = True) -> None:
         if autostart and self.control.is_stopped():
@@ -3466,6 +3741,11 @@ class Worker:
                 self._mark_track(hole, signal)
                 return "halt"
 
+        if (self._update_stop or self.control.is_stopped()) and state_name(transfer) != "COMPLETE":
+            await self._abandon_transfers([transfer])
+            self._mark_track(hole, "stop")
+            return "halt"
+
         self.remember_completed([transfer], artist, title, "track")
         self.active_transfers = []
         self.maybe_auto_import()
@@ -3897,6 +4177,11 @@ class Worker:
 
         await stage_finished()
         self.remember_completed(transfers, artist, title, "album")
+        incomplete = [item for item in transfers if state_name(item) != "COMPLETE"]
+        if incomplete and (self._update_stop or self.control.is_stopped()):
+            await self._abandon_transfers(incomplete)
+            self._mark_album(album_id, artist, title, "stop")
+            return "halt", "stop"
         self.active_transfers = []
         self.maybe_auto_import()
         complete_transfers = [t for t in transfers if state_name(t) == "COMPLETE"]
@@ -4572,8 +4857,7 @@ class Worker:
                 break
             if self.control.is_stopped():
                 for _, transfer, _link in paired:
-                    if state_name(transfer) not in {"COMPLETE", "FAILED", "ABORTED"}:
-                        await abort_transfer(self.client, transfer)
+                    await self._stop_download(transfer)
                 break
             done = sum(1 for name in names if name == "COMPLETE")
             if announce and self.step.kind in {"queued", "downloading"}:
@@ -4779,8 +5063,7 @@ class Worker:
                         break
                     if self.control.is_stopped():
                         for _, transfer, _link in started:
-                            if state_name(transfer) not in {"COMPLETE", "FAILED", "ABORTED"}:
-                                await abort_transfer(self.client, transfer)
+                            await self._stop_download(transfer)
                         break
                     if should_cancel is not None and should_cancel():
                         break
