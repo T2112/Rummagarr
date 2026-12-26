@@ -7,7 +7,7 @@ Rummagarr is a Windows desktop app that fills Lidarr's missing albums and tracks
 [![License: personal use](https://img.shields.io/badge/license-personal%20use-blue)](LICENSE.txt)
 [![CI](https://img.shields.io/github/actions/workflow/status/T2112/Rummagarr/windows-installer.yml?branch=main&label=CI)](https://github.com/T2112/Rummagarr/actions/workflows/windows-installer.yml)
 
-**Version 1.21.0.** The public repository is [T2112/Rummagarr](https://github.com/T2112/Rummagarr).
+**Version 1.22.0.** The public repository is [T2112/Rummagarr](https://github.com/T2112/Rummagarr).
 
 **Names.** Rummagarr is the product. This repository was formerly T2112/lidarr-soulseek (old URLs redirect). The sister project Shellmason lives at [T2112/Shellmason](https://github.com/T2112/Shellmason) (formerly ps-gui-builder).
 
@@ -28,6 +28,7 @@ Rummagarr runs on Windows next to a Lidarr you already have. It searches Soulsee
 - A user who asks for a human check, or whose upload is refused or sits queued with no progress, is held. The file is tried from another user. Rummagarr does not answer the private message. Status shows the user and the message. Settings can turn this off.
 - Optional bridge: Lidarr searches a local Torznab indexer and grabs through a qBittorrent-compatible API. The standalone worker still runs with the bridge off.
 - Help → Check for updates installs a newer release. Sharing limits, favorite-user suggestions, and an optional local crash bundle are included.
+- Cleanup finds leftover files in the complete folder that Lidarr already imported. Review leftovers and sidecar files start unchecked. Delete Selected asks first, then sends files to the Recycle Bin. Cleanup never deletes on its own.
 
 ## Screenshots
 
@@ -100,6 +101,8 @@ That checksum comes from the same GitHub release as the installer. It shows the 
 
 **Search** runs a query you type. Results are grouped by user. Download uses the same queue, conversion, and Lidarr import as an automatic grab, and it uses the login from **Start**.
 
+**Cleanup** scans the complete folder in the background. Cancel stops the scan. Each row shows the Lidarr artist and album, why the file matched, the quality comparison, and the size. A file is offered only when every Lidarr instance that can see that folder agrees the track is imported. Folder names are hints. Bonus tracks, unsure matches, a leftover that is higher quality than the library copy, and files written in the last 15 minutes stay. Review leftovers are listed apart and start unchecked. Cover art, `.nfo`, `.lrc`, and `.txt` start unchecked, and they can be chosen only when every audio file in that folder is a leftover. Stop or pause downloads before **Delete Selected**. The confirmation sends the checked files to the Recycle Bin. If the Recycle Bin is not available, Cleanup deletes nothing. Scan results expire after 30 minutes. Cleanup will not scan when a Lidarr instance is unreachable, when root folders cannot be read, or when the complete folder overlaps a Lidarr library folder.
+
 **Settings → Behavior** edits formats, how long an artist is skipped, MP3 conversion, and the rest of the saved options. Dark is the default theme. Light applies immediately and is saved. The version is on the window title and under **Help → About**. **Help → About → Donate** opens the [GitHub Sponsors](https://github.com/sponsors/T2112) page.
 
 The installed app checks GitHub Releases when it opens. **Help → Check for updates** runs that check immediately. Config, the database, and the log live in `%LOCALAPPDATA%\Rummagarr\`.
@@ -135,13 +138,15 @@ dist\Rummagarr-Setup-1.11.0.exe
 
 The same steps run in GitHub Actions (`.github/workflows/windows-installer.yml`) on `windows-latest`. Pull requests and pushes to `main` upload the installer as a workflow artifact. That artifact is kept for 7 days. Cleanup artifacts (`.github/workflows/cleanup-artifacts.yml`) runs every Monday at 06:15 UTC and deletes workflow artifacts older than 7 days. **Actions → Cleanup artifacts → Run workflow** starts it sooner. The `days` input defaults to 7. The job deletes workflow artifacts only. Releases, tags, caches, workflow runs, and logs stay in place.
 
-To publish a public download, push a tag `v<version>` that matches the `VERSION` file (for example `v1.21.0`). That run of `.github/workflows/windows-installer.yml` (Actions name: Windows installer) creates a draft GitHub Release, attaches `Rummagarr-Setup-<version>.exe` and its `.sha256`, checks those draft files, and publishes the release only after they match. The release notes are the matching section of `CHANGELOG.md`, followed by the install instructions. The release stays a draft if that section is missing or the checksum does not match. You can also publish the version already in `VERSION` without making the tag yourself: **Actions → Windows installer → Run workflow**, and choose the `main` branch. Merging to `main` runs the tests and uploads the installer artifact. It does not publish a release. If that tag is already a published release, the workflow leaves it alone and the job fails.
+To publish a public download, push a tag `v<version>` that matches the `VERSION` file (for example `v1.22.0`). That run of `.github/workflows/windows-installer.yml` (Actions name: Windows installer) creates a draft GitHub Release, attaches `Rummagarr-Setup-<version>.exe` and its `.sha256`, checks those draft files, and publishes the release only after they match. The release notes are the matching section of `CHANGELOG.md`, followed by the install instructions. The release stays a draft if that section is missing or the checksum does not match. You can also publish the version already in `VERSION` without making the tag yourself: **Actions → Windows installer → Run workflow**, and choose the `main` branch. Merging to `main` runs the tests and uploads the installer artifact. It does not publish a release. If that tag is already a published release, the workflow leaves it alone and the job fails.
 
 This cannot be cross-compiled from Linux. PyInstaller builds for the OS it runs on, and Inno Setup is a Windows program. Push the branch and let that workflow produce the `.exe`.
 
 `python main.py` still runs the worker without the window, for the original script install below.
 
 ## Recent changes
+
+Version 1.22.0 adds Cleanup. It previews leftovers in the complete folder that Lidarr already imported, and it sends only the files you confirm to the Recycle Bin. Stop or pause downloads first. Review leftovers and sidecar files start unchecked. If the Recycle Bin is not available, nothing is deleted.
 
 Version 1.21.0 checks the installer checksum before an update. A missing or wrong `.sha256` stops the update, and the file is hashed again right before it starts. Downloads are taken only from GitHub over HTTPS. The installer is not code-signed. The checksum shows the download is intact, not who made it. Copies on 1.20.0 and earlier still have the old updater until they install 1.21.0. A worker that was running is started again if the update does not launch.
 

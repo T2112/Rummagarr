@@ -351,7 +351,7 @@ def _buttons(widget):
 def test_sidebar_replaces_the_tab_strip(desktop):
     assert isinstance(desktop.notebook, PageHost)
     labels = [item._label.cget("text") for item in desktop._nav_items.values()]
-    assert labels == ["Status", "Wanted", "Dashboard", "Stats", "Health", "Search", "Browse", "Messages", "Shared", "Settings"]
+    assert labels == ["Status", "Wanted", "Dashboard", "Stats", "Health", "Cleanup", "Search", "Browse", "Messages", "Shared", "Settings"]
     assert desktop.notebook.select() == str(desktop.status_tab)
     assert desktop.status_tab.winfo_ismapped()
     desktop.notebook.select(desktop.wanted_tab)
@@ -372,6 +372,9 @@ def test_sidebar_replaces_the_tab_strip(desktop):
     desktop.notebook.select(desktop.health_tab)
     desktop.update()
     assert desktop.health_tree.winfo_ismapped()
+    desktop.notebook.select(desktop.cleanup_tab)
+    desktop.update()
+    assert desktop.cleanup_list.winfo_ismapped()
 
 
 def _walk(widget):

@@ -247,6 +247,22 @@ class JobStore:
         keys = ("album_id", "artist", "title", "status", "detail", "updated_at")
         return dict(zip(keys, row))
 
+    def list_jobs(self) -> list[dict]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT album_id, artist, title, status, detail, updated_at FROM jobs"
+            ).fetchall()
+        keys = ("album_id", "artist", "title", "status", "detail", "updated_at")
+        return [dict(zip(keys, row)) for row in rows]
+
+    def list_track_jobs(self) -> list[dict]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT track_id, album_id, artist, title, status, detail, updated_at FROM track_jobs"
+            ).fetchall()
+        keys = ("track_id", "album_id", "artist", "title", "status", "detail", "updated_at")
+        return [dict(zip(keys, row)) for row in rows]
+
     def upsert(self, album_id: int, artist: str, title: str, status: str, detail: str = "") -> None:
         now = datetime.now(timezone.utc).isoformat()
         self._db.execute(
