@@ -165,7 +165,7 @@ class LidarrClient:
         return payload if isinstance(payload, list) else []
 
     def manual_import(self, folder: str) -> list[dict[str, Any]]:
-        payload = self._get("/manualimport", params={"folder": folder}) or []
+        payload = self._get("/manualimport", params={"folder": folder, "filterExistingFiles": "false"}) or []
         return payload if isinstance(payload, list) else []
 
     def queue_records(self) -> list[dict[str, Any]]:

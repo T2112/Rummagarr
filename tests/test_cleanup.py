@@ -123,7 +123,7 @@ class FakeLidarr:
         self.albums_data = list(albums or [])
         self.tracks_data = dict(tracks or {})
         self.files_data = dict(files or {})
-        self.roots = list(roots or [{"path": "/library/music"}])
+        self.roots = [{"path": "/library/music"}] if roots is None else list(roots)
         self.manual = dict(manual or {})
         self.queue = list(queue or [])
         self.commands_data = list(commands or [])
@@ -648,3 +648,168 @@ def test_unreachable_instance_refuses_scan(tmp_path):
 
 def test_format_size_helper():
     assert "KB" in format_size(2048) or format_size(2048).endswith("KB")
+
+
+def _write_bridge_grab(worker, *, state: str, content_path: str, save_path: str = "") -> Path:
+    db = Path(worker.cfg.state_db).with_name(Path(worker.cfg.state_db).stem + "-bridge.sqlite3")
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE IF NOT EXISTS bridge_grabs (hash TEXT PRIMARY KEY, payload TEXT NOT NULL, torrent BLOB)")
+    payload = {"hash": "abc", "state": state, "content_path": content_path, "save_path": save_path or content_path}
+    conn.execute("INSERT OR REPLACE INTO bridge_grabs(hash, payload, torrent) VALUES(?, ?, ?)", ("abc", json.dumps(payload), None))
+    conn.commit()
+    conn.close()
+    return db
+
+
+def test_paused_up_grab_keeps_imported_leftover_and_blocks_removal(tmp_path, monkeypatch):
+    worker = make_worker(tmp_path)
+    folder = worker.cfg.complete_dir / "Adele - 21"
+    folder.mkdir()
+    leftover = aged(write_flac(folder / "Rolling.flac", recording=REC_A))
+    client = ready_client(tmp_path, leftover)
+    result = scan_with(worker, client)
+    assert result.items[0].candidate
+    worker.cfg = replace(worker.cfg, bridge_enabled=True)
+    _write_bridge_grab(worker, state="pausedUP", content_path=str(folder))
+    kept = scan_with(worker, client)
+    assert kept.items[0].candidate is False
+    assert kept.items[0].reason == "Active work"
+    worker.control.stop()
+    worker.step = Step(kind="idle")
+    monkeypatch.setattr("cleanup.recycle_precheck", lambda *args, **kwargs: None)
+    outcome = remove_selected(worker.cfg, worker, result, [leftover], clients={"Home": client}, now=future_now)
+    assert leftover.exists()
+    assert outcome.error
+    worker.close()
+
+
+def test_library_copy_inside_complete_dir_is_kept(tmp_path):
+    worker = make_worker(tmp_path)
+    folder = worker.cfg.complete_dir / "Adele - 21"
+    folder.mkdir()
+    leftover = aged(write_flac(folder / "Rolling.flac", recording=REC_A))
+    library = worker.cfg.complete_dir / "Imported" / "Rolling.flac"
+    library.parent.mkdir()
+    library.write_bytes(b"library")
+    client = ready_client(tmp_path, leftover, files=[file_row(library)])
+    result = scan_with(worker, client)
+    item = next(row for row in result.items if row.path == leftover)
+    assert item.candidate is False
+    assert "complete folder" in item.reason.casefold()
+    worker.close()
+
+
+def test_disc_subfolder_keeps_job_queue_and_bridge_protection(tmp_path):
+    worker = make_worker(tmp_path)
+    album = worker.cfg.complete_dir / "Adele - 21"
+    disc = album / "CD1"
+    disc.mkdir(parents=True)
+    leftover = aged(write_flac(disc / "Rolling.flac", recording=REC_A))
+    client = ready_client(tmp_path, leftover)
+    worker.store.upsert(10, "Adele", "21", "staged", "not-a-path")
+    result = scan_with(worker, client)
+    assert next(item for item in result.items if item.path == leftover).reason == "Active work"
+
+    worker.store.upsert(10, "Adele", "21", "imported", "done")
+    client.queue = [{"outputPath": str(disc)}]
+    result = scan_with(worker, client)
+    assert next(item for item in result.items if item.path == leftover).reason == "Active work"
+
+    client.queue = []
+    worker.cfg = replace(worker.cfg, bridge_enabled=True)
+    _write_bridge_grab(worker, state="downloading", content_path=str(disc))
+    result = scan_with(worker, client)
+    assert next(item for item in result.items if item.path == leftover).reason == "Active work"
+    worker.close()
+
+
+def test_multidisc_sidecar_eligibility_and_pre_removal_recheck(tmp_path, monkeypatch):
+    worker = make_worker(tmp_path)
+    album = worker.cfg.complete_dir / "Adele - 21"
+    cd1 = album / "CD1"
+    cd2 = album / "CD2"
+    cd1.mkdir(parents=True)
+    cd2.mkdir()
+    first = aged(write_flac(cd1 / "Rolling.flac", recording=REC_A))
+    cover = album / "cover.jpg"
+    cover.write_bytes(b"img")
+    aged(cover)
+    lib = library_copy(tmp_path)
+    client = FakeLidarr(
+        albums=[album_row()],
+        tracks={10: [track_row()]},
+        files={10: [file_row(lib)]},
+        roots=[{"path": str(tmp_path / "library")}],
+        manual={
+            str(cd1): [{"path": str(first), "albumId": 10, "tracks": [{"id": 1}]}],
+        },
+    )
+    result = scan_with(worker, client)
+    sidecar = next(item for item in result.items if item.path == cover)
+    assert sidecar.candidate is True
+    assert sidecar.checked is False
+
+    bonus = aged(write_flac(cd2 / "Bonus.flac", recording=REC_B))
+    client.tracks_data[10] = [track_row(), track_row(track_id=2, recording=REC_B, has_file=False, file_id=0)]
+    client.manual[str(cd2)] = [{"path": str(bonus), "albumId": 10, "tracks": [{"id": 2}]}]
+    result = scan_with(worker, client)
+    sidecar = next(item for item in result.items if item.path == cover)
+    assert sidecar.candidate is False
+
+    client.tracks_data[10] = [track_row()]
+    client.manual.pop(str(cd2), None)
+    bonus.unlink()
+    result = scan_with(worker, client)
+    sidecar = next(item for item in result.items if item.path == cover)
+    assert sidecar.candidate is True
+    aged(write_flac(cd2 / "Bonus.flac", recording=REC_B))
+    client.tracks_data[10] = [track_row(), track_row(track_id=2, recording=REC_B, has_file=False, file_id=0)]
+    worker.control.stop()
+    worker.step = Step(kind="idle")
+    monkeypatch.setattr("cleanup.recycle_precheck", lambda *args, **kwargs: None)
+    recycled = []
+
+    def fake_recycle(path, root):
+        recycled.append(path)
+        path.unlink()
+
+    outcome = remove_selected(
+        worker.cfg, worker, result, [cover], clients={"Home": client}, recycler=fake_recycle, now=future_now
+    )
+    assert cover.exists()
+    assert not recycled
+    assert outcome.skipped
+    worker.close()
+
+
+def test_empty_rootfolder_list_refuses_scan(tmp_path):
+    worker = make_worker(tmp_path)
+    client = FakeLidarr(roots=[], albums=[album_row()])
+    result = scan_with(worker, client)
+    assert "root folder" in result.error.casefold()
+    worker.close()
+
+
+def test_recycle_error_does_not_prune_empty_folders(tmp_path, monkeypatch):
+    worker = make_worker(tmp_path)
+    folder = worker.cfg.complete_dir / "Adele - 21"
+    folder.mkdir()
+    leftover = aged(write_flac(folder / "Rolling.flac", recording=REC_A))
+    client = ready_client(tmp_path, leftover)
+    result = scan_with(worker, client)
+    worker.control.stop()
+    worker.step = Step(kind="idle")
+    monkeypatch.setattr("cleanup.recycle_precheck", lambda *args, **kwargs: None)
+
+    def boom(_path, _root):
+        from recycle import RecycleError, RECYCLE_UNAVAILABLE
+
+        raise RecycleError(RECYCLE_UNAVAILABLE)
+
+    outcome = remove_selected(
+        worker.cfg, worker, result, [leftover], clients={"Home": client}, recycler=boom, now=future_now
+    )
+    assert outcome.error
+    assert leftover.exists()
+    assert folder.is_dir()
+    worker.close()

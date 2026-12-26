@@ -3784,7 +3784,9 @@ class DesktopApp(tk.Tk):
         ttk.Button(bar, text="Scan", command=self.start_cleanup_scan).pack(side="left")
         self.cleanup_cancel_btn = ttk.Button(bar, text="Cancel", command=self.cancel_cleanup_scan)
         self.cleanup_cancel_btn.pack(side="left", padx=(8, 0))
-        ttk.Button(bar, text="Delete Selected", command=self.delete_cleanup_selected).pack(side="left", padx=(8, 0))
+        self.cleanup_delete_btn = ttk.Button(bar, text="Delete Selected", command=self.delete_cleanup_selected)
+        self.cleanup_delete_btn.pack(side="left", padx=(8, 0))
+        self.cleanup_delete_btn.state(["disabled"])
         self.cleanup_status = tk.StringVar(value="Scan the complete folder to preview leftovers.")
         ttk.Label(bar, textvariable=self.cleanup_status, style="Muted.TLabel").pack(side="left", padx=(12, 0))
         self.cleanup_progress = ttk.Progressbar(parent, mode="determinate")
@@ -3868,6 +3870,9 @@ class DesktopApp(tk.Tk):
         for child in self.cleanup_list.winfo_children():
             child.destroy()
         self._cleanup_vars = {}
+        button = getattr(self, "cleanup_delete_btn", None)
+        if button is not None:
+            button.state(["disabled"])
 
     def _paint_cleanup(self, result) -> None:
         self._clear_cleanup_list()
@@ -3884,6 +3889,7 @@ class DesktopApp(tk.Tk):
                 ttk.Label(self.cleanup_list, text=folder, style="Muted.TLabel").pack(anchor="w")
                 for item in items:
                     var = tk.BooleanVar(value=bool(item.checked and item.candidate))
+                    var.trace_add("write", lambda *_args: self._sync_cleanup_delete_btn())
                     self._cleanup_vars[str(item.path)] = var
                     line = ttk.Frame(self.cleanup_list, style="Main.TFrame")
                     line.pack(fill="x", pady=1)
@@ -3896,6 +3902,14 @@ class DesktopApp(tk.Tk):
                         f"{item.reason}  ·  {item.quality or '—'}  ·  {format_size(item.size)}"
                     )
                     ttk.Label(line, text=detail).pack(side="left", padx=(6, 0))
+        self._sync_cleanup_delete_btn()
+
+    def _sync_cleanup_delete_btn(self) -> None:
+        button = getattr(self, "cleanup_delete_btn", None)
+        if button is None:
+            return
+        checked = any(var.get() for var in self._cleanup_vars.values())
+        button.state(["!disabled"] if checked else ["disabled"])
 
     def delete_cleanup_selected(self) -> None:
         scan = self._cleanup_scan
@@ -3915,7 +3929,7 @@ class DesktopApp(tk.Tk):
             return
         if not messagebox.askyesno(
             "Delete Selected",
-            f"Send {len(chosen)} file(s) to the Recycle Bin?",
+            f"Send {len(chosen)} file(s) to the Recycle Bin? You can restore them from the Recycle Bin.",
             parent=self,
         ):
             return

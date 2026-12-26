@@ -52,7 +52,9 @@ SIDECAR_EXT = {
 }
 _ACTIVE_JOB = {"downloading", "staged"}
 _BUSY_STEPS = {"queued", "downloading", "converting"}
-_FINISHED_GRAB = {"pausedup", "uploaded", "stalledup", "checkingup", "forcedup"}
+# pausedUP is a finished download still waiting for Lidarr to move it.
+# Any grab row that is still in the bridge database, except an unused offer,
+# is unfinished work.
 _MB_TRACK = "musicbrainz_trackid"
 _MB_RELEASE = "musicbrainz_albumid"
 _MB_GROUP = "musicbrainz_releasegroupid"
@@ -514,12 +516,11 @@ def read_bridge_grabs(cfg) -> tuple[list[dict] | None, str]:
 
 
 def unfinished_grabs(rows: list[dict]) -> list[dict]:
+    """Grab rows still on disk. Offered rows were never downloaded."""
     found = []
     for row in rows:
         state = str(row.get("state") or "").casefold()
         if state in {"", "offered"}:
-            continue
-        if state in _FINISHED_GRAB:
             continue
         found.append(row)
     return found
@@ -565,6 +566,54 @@ def folder_is_protected(folder: Path, names: set[str]) -> bool:
             return True
         if label.startswith(name + " ("):
             return True
+    return False
+
+
+def album_folder_for(path: Path, root: Path) -> Path:
+    """Top-level album folder under complete_dir, or under Review."""
+    try:
+        rel = Path(os.path.abspath(path)).relative_to(Path(os.path.abspath(root)))
+    except ValueError:
+        return Path(path).parent
+    parts = rel.parts
+    if not parts:
+        return Path(root)
+    if parts[0].casefold() == "review":
+        if len(parts) >= 2:
+            return Path(root) / parts[0] / parts[1]
+        return Path(root) / parts[0]
+    return Path(root) / parts[0]
+
+
+def library_inside_scan_root(library_path: str, cfg) -> bool:
+    """True when a Lidarr library file sits in the imports folder."""
+    text = (library_path or "").strip()
+    if not text:
+        return False
+    root = Path(cfg.complete_dir)
+    forms = [text]
+    scan = str(getattr(cfg, "lidarr_scan_path", "") or "")
+    remote = str(getattr(cfg, "bridge_remote_path", "") or "")
+    for mapped_root in (scan, remote):
+        local = reverse_map(text, root, mapped_root)
+        if local is not None:
+            forms.append(str(local))
+    root_fold = _fold_path(root)
+    scan_fold = _fold_path(scan) if scan else ""
+    remote_fold = _fold_path(remote) if remote else ""
+    for form in forms:
+        folded = _fold_path(form)
+        if folded == root_fold or (root_fold and folded.startswith(root_fold + "\\")):
+            return True
+        if scan_fold and (folded == scan_fold or folded.startswith(scan_fold + "\\")):
+            return True
+        if remote_fold and (folded == remote_fold or folded.startswith(remote_fold + "\\")):
+            return True
+        try:
+            if _is_relative_to(Path(form), root) or _paths_equal(form, root):
+                return True
+        except OSError:
+            continue
     return False
 
 
@@ -713,17 +762,33 @@ def _track_by_foreign_track(tracks: list[dict], track_id: str, album_id: int | N
 
 
 def _manual_for_file(rows: list[dict], path: Path, mapped_paths: list[str]) -> dict | None:
-    names = {_fold_path(path), path.name.casefold()}
+    wanted_paths = {_fold_path(path)}
+    wanted_folders: set[str] = set()
+    folder_known = False
     for mapped in mapped_paths:
-        names.add(_fold_path(mapped))
-        names.add(Path(mapped.replace("\\", "/")).name.casefold())
+        wanted_paths.add(_fold_path(mapped))
+        mapped_path = Path(str(mapped).replace("\\", "/"))
+        if mapped_path.name.casefold() == path.name.casefold():
+            wanted_folders.add(_fold_path(str(mapped_path.parent)))
+        else:
+            wanted_folders.add(_fold_path(mapped))
+        folder_known = True
     hits = []
     for row in rows:
         raw = str(row.get("path") or row.get("relativePath") or "")
         if not raw:
             continue
         folded = _fold_path(raw)
-        if folded in names or Path(raw.replace("\\", "/")).name.casefold() == path.name.casefold():
+        if folded in wanted_paths:
+            hits.append(row)
+            continue
+        raw_parent = _fold_path(str(Path(raw.replace("\\", "/")).parent))
+        raw_name = Path(raw.replace("\\", "/")).name.casefold()
+        if folder_known:
+            if raw_parent in wanted_folders and raw_name == path.name.casefold():
+                hits.append(row)
+            continue
+        if raw_name == path.name.casefold():
             hits.append(row)
     if len(hits) == 1:
         return hits[0]
@@ -829,11 +894,12 @@ class CleanupScanner:
             protected |= self._bridge_folder_names(grabs, root)
             files = self._walk(root)
             total = max(1, len(files))
-            audio_by_folder: dict[Path, list[Path]] = {}
+            audio_by_album: dict[Path, list[Path]] = {}
             for path in files:
-                audio_by_folder.setdefault(path.parent, [])
+                album = album_folder_for(path, root)
+                audio_by_album.setdefault(album, [])
                 if path.suffix.lower() in AUDIO_EXT:
-                    audio_by_folder[path.parent].append(path)
+                    audio_by_album[album].append(path)
             judged: dict[Path, CleanupItem] = {}
             for index, path in enumerate(files, start=1):
                 if should_cancel is not None and should_cancel():
@@ -852,20 +918,23 @@ class CleanupScanner:
                     protected=protected,
                 )
             items: list[CleanupItem] = []
-            folders = sorted({path.parent for path in files}, key=lambda item: str(item).casefold())
-            for folder in folders:
-                audio_items = [judged[path] for path in audio_by_folder.get(folder, []) if path in judged]
+            albums = sorted(audio_by_album, key=lambda item: str(item).casefold())
+            extra_albums = {album_folder_for(path, root) for path in files}
+            for album in sorted(extra_albums | set(albums), key=lambda item: str(item).casefold()):
+                audio_items = [judged[path] for path in audio_by_album.get(album, []) if path in judged]
                 all_audio_matched = bool(audio_items) and all(item.candidate for item in audio_items)
                 for item in audio_items:
                     items.append(item)
                 for path in files:
-                    if path.parent != folder or path.suffix.lower() in AUDIO_EXT:
+                    if album_folder_for(path, root) != album or path.suffix.lower() in AUDIO_EXT:
                         continue
                     items.append(
                         self._judge_sidecar(
                             path,
                             root,
-                            eligible=all_audio_matched and not protect_all and not folder_is_protected(folder, protected),
+                            eligible=all_audio_matched
+                            and not protect_all
+                            and not folder_is_protected(album, protected),
                         )
                     )
             result.items = items
@@ -912,9 +981,11 @@ class CleanupScanner:
                 roots = view.client.root_folders()
             except Exception:
                 return "Could not read Lidarr root folders."
-            if not isinstance(roots, list):
+            if not isinstance(roots, list) or not roots:
                 return "Could not read Lidarr root folders."
             view.roots = [str(item.get("path") or "") for item in roots if isinstance(item, dict)]
+            if not any(view.roots):
+                return "Could not read Lidarr root folders."
             for folder in view.roots:
                 if folder and _overlap(root, Path(folder)):
                     return "The complete folder overlaps a Lidarr root folder."
@@ -960,8 +1031,8 @@ class CleanupScanner:
                     )
                     if mapped is None:
                         continue
-                    folder = mapped if mapped.is_dir() else mapped.parent
-                    names.add(folder.name.casefold())
+                    folder = mapped if mapped.suffix == "" else mapped.parent
+                    names.add(album_folder_for(folder, root).name.casefold())
         return names
 
     def _bridge_folder_names(self, grabs: list[dict], root: Path) -> set[str]:
@@ -974,7 +1045,7 @@ class CleanupScanner:
             if mapped is None:
                 continue
             folder = mapped if mapped.suffix == "" else mapped.parent
-            names.add(folder.name.casefold())
+            names.add(album_folder_for(folder, root).name.casefold())
         return names
 
     def _walk(self, root: Path) -> list[Path]:
@@ -1109,7 +1180,8 @@ class CleanupScanner:
             stat=stat,
             reason="Kept",
         )
-        if protect_all or folder_is_protected(path.parent, protected):
+        album_dir = album_folder_for(path, root)
+        if protect_all or folder_is_protected(album_dir, protected):
             item.reason = "Active work"
             return item
         if recently_written(path, now=self._now()):
@@ -1137,6 +1209,13 @@ class CleanupScanner:
         if seeing == 0 or not votes:
             item.reason = "No Lidarr instance confirmed this file"
             return item
+        if any(library_inside_scan_root(str(vote.get("library_path") or ""), self.cfg) for vote in votes):
+            item.reason = "Library file is inside the complete folder"
+            first = votes[0]
+            item.artist = first.get("artist") or ""
+            item.album = first.get("album") or ""
+            item.quality = first.get("quality") or ""
+            return item
         if not all(vote["ok"] for vote in votes):
             item.reason = votes[0].get("reason") or "Kept"
             first = votes[0]
@@ -1158,9 +1237,7 @@ class CleanupScanner:
         return item
 
     def _instance_verdict(self, view: _InstanceView, path: Path, tags: TagIds) -> dict | None:
-        hint_artist, hint_album = _folder_hint(path.parent if path.parent.name.casefold() != "review" else path.parent)
-        if path.parent.parent.name.casefold() == "review":
-            hint_artist, hint_album = _folder_hint(path.parent)
+        hint_artist, hint_album = _folder_hint(album_folder_for(path, Path(self.cfg.complete_dir)))
         album = _match_album(view.albums, tags, hint_artist, hint_album)
         manual_rows = self._manualimport(view, path.parent)
         if manual_rows is None:
@@ -1232,7 +1309,16 @@ class CleanupScanner:
         if not library_path:
             return {"ok": False, "reason": "Lidarr track file is missing", "instance": view.name}
         if _paths_equal(library_path, path):
-            return {"ok": False, "reason": "Library file is this leftover", "instance": view.name}
+            return {"ok": False, "reason": "Library file is this leftover", "instance": view.name, "library_path": library_path, "artist": _album_artist(album), "album": album.get("title") or ""}
+        if library_inside_scan_root(library_path, self.cfg):
+            return {
+                "ok": False,
+                "reason": "Library file is inside the complete folder",
+                "instance": view.name,
+                "library_path": library_path,
+                "artist": _album_artist(album),
+                "album": str(album.get("title") or ""),
+            }
         if _library_reachable_missing(library_path, Path(self.cfg.complete_dir)):
             # If the path exists, reachable_missing is False. If parent exists and file does not, keep.
             try:
@@ -1267,6 +1353,23 @@ class CleanupScanner:
             "library_path": library_path,
             "track_id": int(chosen.get("id") or 0),
         }
+
+    def _sidecar_still_eligible(self, item: CleanupItem, root: Path, views, protect_all: bool, protected: set[str]) -> bool:
+        album = album_folder_for(item.path, root)
+        if protect_all or folder_is_protected(album, protected):
+            return False
+        audio_paths = [
+            path
+            for path in self._walk(root)
+            if album_folder_for(path, root) == album and path.suffix.lower() in AUDIO_EXT
+        ]
+        if not audio_paths:
+            return False
+        for path in audio_paths:
+            judged = self._judge_audio(path, root, views, protect_all=protect_all, protected=protected)
+            if not judged.candidate:
+                return False
+        return True
 
     def _judge_sidecar(self, path: Path, root: Path, *, eligible: bool) -> CleanupItem:
         stat = file_stat(path)
@@ -1405,9 +1508,14 @@ def remove_selected(
             protected |= current_album_folder_names(worker)
             protected |= scanner._queue_folder_names(views, root)
             protected |= scanner._bridge_folder_names(grabs, root)
-            if protect_all or folder_is_protected(item.folder, protected):
+            album_dir = album_folder_for(item.path, root)
+            if protect_all or folder_is_protected(album_dir, protected):
                 result.skipped.append((item.path, "Active work"))
                 continue
+            if item.kind == "sidecar":
+                if not scanner._sidecar_still_eligible(item, root, views, protect_all, protected):
+                    result.skipped.append((item.path, "Sidecar kept"))
+                    continue
             if item.kind == "audio":
                 tags = read_tag_ids(item.path)
                 changed = False
@@ -1434,6 +1542,10 @@ def remove_selected(
                     previous = item.library_paths.get(view.name) or ""
                     if previous and library and not _paths_equal(previous, library):
                         result.skipped.append((item.path, "Lidarr evidence changed"))
+                        changed = True
+                        break
+                    if library_inside_scan_root(library, cfg):
+                        result.skipped.append((item.path, "Library file is inside the complete folder"))
                         changed = True
                         break
                     if library:
@@ -1463,7 +1575,8 @@ def remove_selected(
                 result.stopped = True
                 break
             result.recycled.append(item.path)
-        prune_empty_folders(root)
+        if not result.stopped and not result.error:
+            prune_empty_folders(root)
         return result
     except LidarrUnreachable:
         result.error = "Lidarr unreachable"

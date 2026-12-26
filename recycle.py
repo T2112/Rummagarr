@@ -17,6 +17,7 @@ from pathlib import Path
 log = logging.getLogger("rummagarr")
 
 RECYCLE_UNAVAILABLE = "Recycle Bin not available here"
+RECYCLE_UNVERIFIED = "could not verify in Recycle Bin"
 MAX_PATH_CHARS = 259
 DRIVE_FIXED = 3
 FOF_ALLOWUNDO = 0x40
@@ -261,6 +262,7 @@ def current_user_sid() -> str:
     ConvertSidToStringSidW = advapi32.ConvertSidToStringSidW
     ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
     ConvertSidToStringSidW.restype = wintypes.BOOL
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
     token = wintypes.HANDLE()
     if not OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(token)):
         raise RecycleError(RECYCLE_UNAVAILABLE)
@@ -438,39 +440,82 @@ def _recycle_bin_dir(root: Path, sid: str) -> Path:
     return mount / "$Recycle.Bin" / sid
 
 
-def _read_i_original_path(info_path: Path) -> str:
+def _read_i_record(info_path: Path) -> tuple[str, int]:
+    """Original path and deletion FILETIME from a Recycle Bin $I file."""
     data = info_path.read_bytes()
     if len(data) < 24:
-        raise RecycleError(RECYCLE_UNAVAILABLE)
+        raise RecycleError(RECYCLE_UNVERIFIED)
     version = int.from_bytes(data[0:8], "little")
+    deleted = int.from_bytes(data[16:24], "little")
     if version >= 2:
         if len(data) < 28:
-            raise RecycleError(RECYCLE_UNAVAILABLE)
+            raise RecycleError(RECYCLE_UNVERIFIED)
         chars = int.from_bytes(data[24:28], "little")
         raw = data[28 : 28 + chars * 2]
-        return raw.decode("utf-16le", errors="strict").rstrip("\x00")
+        return raw.decode("utf-16le", errors="strict").rstrip("\x00"), deleted
     raw = data[24:]
-    return raw.decode("utf-16le", errors="ignore").split("\x00", 1)[0]
+    return raw.decode("utf-16le", errors="ignore").split("\x00", 1)[0], deleted
 
 
-def find_in_recycle_bin(original: Path, root: Path, *, sid: str | None = None) -> bool:
-    """True when $Recycle.Bin holds an $I record for this original path."""
-    sid = sid or current_user_sid()
-    folder = _recycle_bin_dir(root, sid)
-    wanted = _norm_text(original).casefold()
+def _read_i_original_path(info_path: Path) -> str:
+    path, _deleted = _read_i_record(info_path)
+    return path
+
+
+def filetime_to_unix(filetime: int) -> float:
+    return (int(filetime) / 10_000_000) - 11_644_473_600
+
+
+def _i_matches(entry: Path, wanted: str, *, now: float | None = None, max_age: float = 300.0) -> bool:
+    name = entry.name
+    if not name.startswith("$I") and not name.startswith("$i"):
+        return False
+    try:
+        recorded, deleted = _read_i_record(entry)
+    except (OSError, RecycleError, UnicodeError):
+        return False
+    if _norm_text(recorded).casefold() != wanted:
+        return False
+    if now is None:
+        return True
+    try:
+        stamp = filetime_to_unix(deleted)
+    except (OverflowError, ValueError, OSError):
+        return False
+    return abs(now - stamp) <= max_age
+
+
+def _scan_i_folder(folder: Path, wanted: str, *, now: float | None = None) -> bool:
     try:
         entries = list(folder.iterdir())
-    except OSError as exc:
-        raise RecycleError(RECYCLE_UNAVAILABLE) from exc
+    except OSError:
+        return False
     for entry in entries:
-        name = entry.name
-        if not name.startswith("$I") and not name.startswith("$i"):
+        if _i_matches(entry, wanted, now=now):
+            return True
+    return False
+
+
+def find_in_recycle_bin(original: Path, root: Path, *, sid: str | None = None, now: float | None = None) -> bool:
+    """True when $Recycle.Bin holds an $I record for this original path."""
+    sid = sid or current_user_sid()
+    wanted = _norm_text(original).casefold()
+    folder = _recycle_bin_dir(root, sid)
+    if _scan_i_folder(folder, wanted, now=None):
+        return True
+    mount = Path(_volume_root_for(root))
+    recycle_root = mount / "$Recycle.Bin"
+    try:
+        others = list(recycle_root.iterdir())
+    except OSError as exc:
+        raise RecycleError(RECYCLE_UNVERIFIED) from exc
+    stamp = time.time() if now is None else now
+    for other in others:
+        if not other.is_dir():
             continue
-        try:
-            recorded = _norm_text(_read_i_original_path(entry)).casefold()
-        except (OSError, RecycleError, UnicodeError):
+        if other.name.casefold() == sid.casefold():
             continue
-        if recorded == wanted:
+        if _scan_i_folder(other, wanted, now=stamp):
             return True
     return False
 
@@ -490,7 +535,7 @@ def verify_recycled(original: Path, root: Path, *, attempts: int = 8, delay: flo
         except OSError as exc:
             last_error = exc
         time.sleep(delay)
-    raise RecycleError(RECYCLE_UNAVAILABLE) from last_error
+    raise RecycleError(RECYCLE_UNVERIFIED) from last_error
 
 
 def recycle_file(path: Path, root: Path) -> None:
