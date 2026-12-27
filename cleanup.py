@@ -162,14 +162,20 @@ class RemovalResult:
 
 
 def format_size(num: int) -> str:
-    value = float(max(0, int(num or 0)))
+    try:
+        raw = int(num or 0)
+    except (TypeError, ValueError):
+        raw = 0
+    if raw <= 0:
+        return "0 B"
+    value = float(raw)
     for unit in ("B", "KB", "MB", "GB"):
         if value < 1024 or unit == "GB":
             if unit == "B":
                 return f"{int(value)} {unit}"
             return f"{value:.1f} {unit}"
         value /= 1024
-    return f"{int(num)} B"
+    return f"{raw} B"
 
 
 def _fold_path(path: str | Path) -> str:
@@ -213,23 +219,17 @@ _REALPATH_DIR_CACHE: dict[str, str] = {}
 
 
 def cached_realpath(path: str | Path) -> str:
-    """Resolve a path, reusing the parent directory's realpath."""
+    """Resolve the full path, including a symlink target, and reuse the result."""
     text = str(path)
-    parent = os.path.dirname(text)
-    name = os.path.basename(text)
-    if parent:
-        cached = _REALPATH_DIR_CACHE.get(parent)
-        if cached is None:
-            try:
-                cached = os.path.realpath(parent)
-            except OSError:
-                cached = parent
-            _REALPATH_DIR_CACHE[parent] = cached
-        return os.path.join(cached, name) if name else cached
+    cached = _REALPATH_DIR_CACHE.get(text)
+    if cached is not None:
+        return cached
     try:
-        return os.path.realpath(text)
+        resolved = os.path.realpath(text)
     except OSError:
-        return text
+        resolved = text
+    _REALPATH_DIR_CACHE[text] = resolved
+    return resolved
 
 
 def _is_relative_to(path: Path, root: Path) -> bool:
@@ -1154,6 +1154,12 @@ class CleanupScanner:
             if grabs is None:
                 result.error = bridge_error or "Bridge database cannot be read"
                 return result
+            blocking = self._global_block_message(views)
+            if blocking:
+                result.error = blocking
+                result.items = []
+                result.reclaimable = 0
+                return result
             protect_all = worker_holds_scan_root(self.worker)
             protected = protected_folder_names(self.worker.store)
             protected |= current_album_folder_names(self.worker)
@@ -1446,6 +1452,30 @@ class CleanupScanner:
             for album in view.albums
             if int(album.get("artistId") or 0) == artist_id
         ]
+
+    def _active_file_commands(self, views: list[_InstanceView]) -> list[str]:
+        names: list[str] = []
+        seen: set[str] = set()
+        for view in views:
+            for cmd in view.commands:
+                if not command_moves_files(cmd):
+                    continue
+                label = str(cmd.get("name") or cmd.get("commandName") or "Lidarr command").strip()
+                key = label.casefold()
+                if key in seen:
+                    continue
+                seen.add(key)
+                names.append(label)
+        return names
+
+    def _global_block_message(self, views: list[_InstanceView]) -> str:
+        commands = self._active_file_commands(views)
+        if commands:
+            joined = ", ".join(commands)
+            return f"Lidarr is currently running {joined}. Wait for Lidarr to finish, then scan again."
+        if worker_holds_scan_root(self.worker):
+            return "Rummagarr is importing or downloading. Wait for that work to finish, then scan again."
+        return ""
 
     def _queue_folder_names(self, views: list[_InstanceView], root: Path) -> set[str]:
         names: set[str] = set()
@@ -1984,6 +2014,7 @@ def remove_selected(
     delete_mode: str = "recycle",
 ) -> RemovalResult:
     clock = now or time.time
+    _REALPATH_DIR_CACHE.clear()
     result = RemovalResult()
     mode = (delete_mode or "recycle").strip().casefold() or "recycle"
     result.delete_mode = mode

@@ -528,7 +528,8 @@ def test_converting_step_refuses_removal_and_import_thread_holds_root(tmp_path, 
     worker._import_paths.clear()
     worker.step = Step(kind="idle")
     result = scan_with(worker, client)
-    assert result.items[0].reason == "Active work"
+    assert result.items == []
+    assert "importing" in result.error.casefold() or "scan again" in result.error.casefold()
     hold.set()
     thread.join(timeout=1)
     worker.close()
@@ -707,6 +708,8 @@ def test_unreachable_instance_refuses_scan(tmp_path):
 
 
 def test_format_size_helper():
+    assert format_size(0) == "0 B"
+    assert "0 candidate file(s), 0 B reclaimable." == f"{0} candidate file(s), {format_size(0)} reclaimable."
     assert "KB" in format_size(2048) or format_size(2048).endswith("KB")
 
 
@@ -1038,7 +1041,9 @@ def test_refresh_artist_does_not_protect_complete_but_import_commands_do(tmp_pat
         client.commands_data = [{"name": name, "status": "started"}]
         client.calls.clear()
         result = scan_with(worker, client)
-        assert result.items[0].reason == "Active work"
+        assert result.error
+        assert name in result.error
+        assert result.items == []
         assert not any(call[0] == "manualimport" for call in client.calls)
     worker.close()
 
@@ -1184,6 +1189,67 @@ def test_walk_cancels_reports_progress_and_skips_symlinks(tmp_path):
         cancelled = "cancel" in str(exc).casefold() or exc.__class__.__name__ == "CleanupCancelled"
     assert cancelled
     assert time.time() - started < 2
+    worker.close()
+
+
+def test_global_lidarr_command_short_circuits_without_walking(tmp_path, monkeypatch):
+    worker = make_worker(tmp_path)
+    folder = worker.cfg.complete_dir / "Adele - 21"
+    folder.mkdir()
+    aged(write_flac(folder / "Rolling.flac", recording=REC_A))
+    client = ready_client(tmp_path, folder / "Rolling.flac")
+    client.commands_data = [
+        {"name": "RescanFolders", "status": "started"},
+        {"name": "ProcessMonitoredDownloads", "status": "queued"},
+    ]
+    walked = {"called": False}
+
+    def boom(*_args, **_kwargs):
+        walked["called"] = True
+        raise AssertionError("walk should not run")
+
+    monkeypatch.setattr(CleanupScanner, "_walk", boom)
+    result = scan_with(worker, client)
+    assert not walked["called"]
+    assert result.items == []
+    assert "RescanFolders" in result.error
+    assert "ProcessMonitoredDownloads" in result.error
+    worker.close()
+
+
+def test_cached_realpath_resolves_symlink_and_clears_on_removal(tmp_path, monkeypatch):
+    from cleanup import _REALPATH_DIR_CACHE, cached_realpath
+
+    target = tmp_path / "real.flac"
+    target.write_bytes(b"abc")
+    link = tmp_path / "link.flac"
+    link.symlink_to(target)
+    _REALPATH_DIR_CACHE.clear()
+    resolved = cached_realpath(link)
+    assert Path(resolved) == target.resolve()
+    assert str(link) in _REALPATH_DIR_CACHE
+
+    worker = make_worker(tmp_path)
+    folder = worker.cfg.complete_dir / "Adele - 21"
+    folder.mkdir()
+    leftover = aged(write_flac(folder / "Rolling.flac", recording=REC_A))
+    client = ready_client(tmp_path, leftover)
+    result = scan_with(worker, client)
+    worker.control.stop()
+    worker.step = Step(kind="idle")
+    _REALPATH_DIR_CACHE["stale"] = "stale"
+    monkeypatch.setattr("cleanup.recycle_bin_available", lambda _root: False)
+    result.delete_mode = "permanent"
+    remove_selected(
+        worker.cfg,
+        worker,
+        result,
+        [leftover],
+        clients={"Home": client},
+        now=future_now,
+        delete_mode="permanent",
+    )
+    assert "stale" not in _REALPATH_DIR_CACHE
     worker.close()
 
 
