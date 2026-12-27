@@ -56,14 +56,27 @@ SIDECAR_EXT = {
 _ACTIVE_JOB = {"downloading", "staged"}
 _BUSY_STEPS = {"queued", "downloading", "converting"}
 _ACTIVE_COMMAND_STATUS = {"queued", "started", "running"}
-# Commands that can move, import, or scan files in Complete or the library.
-_FILE_COMMANDS = {
-    "downloadedalbumsscan",
-    "manualimport",
-    "renamefiles",
-    "renameartist",
-    "rescanfolders",
-    "checkforfinisheddownload",
+# Known read-only / metadata / housekeeping commands. Anything else that is
+# queued or running is treated as file work and protects Complete.
+_SAFE_COMMANDS = {
+    "refreshartist",
+    "refreshalbum",
+    "artistsearch",
+    "albumsearch",
+    "missingalbumsearch",
+    "cutoffunmetalbumsearch",
+    "rsssync",
+    "applicationupdatecheck",
+    "applicationupdate",
+    "messagingcleanup",
+    "housekeeping",
+    "backup",
+    "checkhealth",
+    "cleanuprecyclebin",
+    "importlistsync",
+    "clearblocklist",
+    "clearlog",
+    "deleteupdatefiles",
 }
 _PROGRESS_INTERVAL = 0.25
 _YIELD_EVERY = 25
@@ -724,14 +737,19 @@ def _album_artist(album: dict) -> str:
 
 
 def command_moves_files(cmd: dict) -> bool:
-    """True when a running Lidarr command can import, rename, or scan files."""
+    """True when a running Lidarr command is not a known read-only task.
+
+    Unknown or new command names fail closed and protect Complete.
+    """
     if not isinstance(cmd, dict):
         return False
     status = str(cmd.get("status") or "").casefold()
     if status not in _ACTIVE_COMMAND_STATUS:
         return False
     name = str(cmd.get("name") or cmd.get("commandName") or "").casefold().replace(" ", "")
-    return name in _FILE_COMMANDS
+    if not name:
+        return True
+    return name not in _SAFE_COMMANDS
 
 
 def slim_album(album: dict) -> dict:

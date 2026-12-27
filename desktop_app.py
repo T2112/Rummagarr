@@ -3998,19 +3998,30 @@ class DesktopApp(tk.Tk):
             return
         chosen = []
         chosen_size = 0
+        chosen_folders: list[str] = []
+        seen_folders: set[str] = set()
         for item in scan.items:
             if str(item.path) in self._cleanup_checked and item.candidate:
                 chosen.append(item.path)
                 chosen_size += int(item.size or 0)
+                folder_name = item.folder.name
+                if folder_name not in seen_folders:
+                    seen_folders.add(folder_name)
+                    chosen_folders.append(folder_name)
         if not chosen:
             self.cleanup_status.set("Select at least one file.")
             return
         delete_mode = getattr(scan, "delete_mode", "recycle") or "recycle"
         if delete_mode == "permanent":
             title = "Permanently Delete Selected"
+            shown = chosen_folders[:8]
+            preview = ", ".join(shown)
+            extra = len(chosen_folders) - len(shown)
+            if extra > 0:
+                preview += f", and {extra} more folders"
             prompt = (
-                f"Permanently delete {len(chosen)} file(s) ({format_size(chosen_size)})? "
-                "This cannot be undone."
+                f"Permanently delete {len(chosen)} file(s) ({format_size(chosen_size)}) "
+                f"from {preview}? This cannot be undone."
             )
         else:
             title = "Delete Selected"

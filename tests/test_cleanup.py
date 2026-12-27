@@ -975,7 +975,7 @@ def test_refresh_artist_does_not_protect_complete_but_import_commands_do(tmp_pat
     result = scan_with(worker, client)
     assert result.items[0].candidate
 
-    for name in ("DownloadedAlbumsScan", "ManualImport", "RenameArtist"):
+    for name in ("DownloadedAlbumsScan", "ManualImport", "RenameArtist", "ProcessMonitoredDownloads", "MoveArtist", "SomeNewLidarrCommand"):
         client.commands_data = [{"name": name, "status": "started"}]
         client.calls.clear()
         result = scan_with(worker, client)
