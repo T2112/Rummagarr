@@ -377,6 +377,37 @@ def test_sidebar_replaces_the_tab_strip(desktop):
     assert desktop.cleanup_list.winfo_ismapped()
 
 
+def test_cleanup_tree_does_not_create_a_widget_per_file(desktop):
+    from cleanup import CleanupItem, ScanResult
+
+    items = []
+    root = desktop.worker.cfg.complete_dir
+    for index in range(1000):
+        folder = root / f"Artist - Album {index}"
+        items.append(
+            CleanupItem(
+                path=folder / "01.flac",
+                folder=folder,
+                group="leftover",
+                kind="audio",
+                candidate=index < 3,
+                checked=index < 3,
+                artist="Artist",
+                album=f"Album {index}",
+                reason="Imported" if index < 3 else "Kept",
+                size=100,
+            )
+        )
+    desktop._paint_cleanup(ScanResult(started_at=time.time(), root=root, items=items))
+    desktop.update_idletasks()
+    boxes = [widget for widget in _walk(desktop.cleanup_tab) if widget.winfo_class() == "TCheckbutton"]
+    assert boxes == []
+    assert len(desktop.cleanup_tree.get_children()) <= 4
+    group = desktop.cleanup_tree.get_children()[0]
+    folders = desktop.cleanup_tree.get_children(group)
+    assert any(desktop.cleanup_tree.item(iid, "text").startswith("Kept") for iid in folders)
+
+
 def _walk(widget):
     yield widget
     for child in widget.winfo_children():

@@ -55,6 +55,18 @@ SIDECAR_EXT = {
 }
 _ACTIVE_JOB = {"downloading", "staged"}
 _BUSY_STEPS = {"queued", "downloading", "converting"}
+_ACTIVE_COMMAND_STATUS = {"queued", "started", "running"}
+# Commands that can move, import, or scan files in Complete or the library.
+_FILE_COMMANDS = {
+    "downloadedalbumsscan",
+    "manualimport",
+    "renamefiles",
+    "renameartist",
+    "rescanfolders",
+    "checkforfinisheddownload",
+}
+_PROGRESS_INTERVAL = 0.25
+_YIELD_EVERY = 25
 # pausedUP is a finished download still waiting for Lidarr to move it.
 # Any grab row that is still in the bridge database, except an unused offer,
 # is unfinished work.
@@ -688,12 +700,16 @@ class _InstanceView:
         self.name = spec.get("name") or "Home"
         self.scan_path = str(spec.get("scan_path") or "")
         self.albums: list[dict] = []
+        self.album_by_id: dict[int, dict] = {}
+        self.album_by_mb: dict[str, list[dict]] = {}
+        self.album_by_name: dict[tuple[str, str], list[dict]] = {}
         self.roots: list[str] = []
         self.tracks: dict[int, list[dict]] = {}
         self.files: dict[int, list[dict]] = {}
         self.manual: dict[str, list[dict] | None] = {}
         self.queue: list[dict] = []
         self.commands: list[dict] = []
+        self.audio_folders: set[str] = set()
 
     def close(self) -> None:
         try:
@@ -707,15 +723,146 @@ def _album_artist(album: dict) -> str:
     return str(artist.get("artistName") or album.get("artistName") or "")
 
 
+def command_moves_files(cmd: dict) -> bool:
+    """True when a running Lidarr command can import, rename, or scan files."""
+    if not isinstance(cmd, dict):
+        return False
+    status = str(cmd.get("status") or "").casefold()
+    if status not in _ACTIVE_COMMAND_STATUS:
+        return False
+    name = str(cmd.get("name") or cmd.get("commandName") or "").casefold().replace(" ", "")
+    return name in _FILE_COMMANDS
+
+
+def slim_album(album: dict) -> dict:
+    artist = _album_artist(album)
+    releases = []
+    raw_releases = album.get("releases") if isinstance(album.get("releases"), list) else []
+    for item in raw_releases:
+        if isinstance(item, dict) and item.get("foreignReleaseId"):
+            releases.append({"foreignReleaseId": str(item.get("foreignReleaseId") or "")})
+    return {
+        "id": album.get("id"),
+        "title": album.get("title") or "",
+        "foreignAlbumId": album.get("foreignAlbumId") or "",
+        "foreignReleaseId": album.get("foreignReleaseId") or "",
+        "artistName": artist,
+        "artist": {"artistName": artist},
+        "releases": releases,
+    }
+
+
+def slim_track(track: dict) -> dict:
+    nested = track.get("trackFile") if isinstance(track.get("trackFile"), dict) else None
+    return {
+        "id": track.get("id"),
+        "albumId": track.get("albumId"),
+        "title": track.get("title") or "",
+        "hasFile": bool(track.get("hasFile")),
+        "foreignRecordingId": track.get("foreignRecordingId") or "",
+        "foreignTrackId": track.get("foreignTrackId") or "",
+        "trackFileId": track.get("trackFileId") or (nested.get("id") if nested else None),
+        "trackFile": {"id": nested.get("id")} if nested and nested.get("id") else None,
+    }
+
+
+def slim_track_file(track_file: dict) -> dict:
+    quality = track_file.get("quality") if isinstance(track_file.get("quality"), dict) else {}
+    inner = quality.get("quality") if isinstance(quality.get("quality"), dict) else quality
+    media = track_file.get("mediaInfo") if isinstance(track_file.get("mediaInfo"), dict) else {}
+    track_ids = track_file.get("trackIds") if isinstance(track_file.get("trackIds"), list) else []
+    return {
+        "id": track_file.get("id"),
+        "path": track_file.get("path") or "",
+        "quality": {"quality": {"name": str((inner or {}).get("name") or quality.get("name") or "")}},
+        "mediaInfo": {"audioBitRate": media.get("audioBitRate") or ""},
+        "trackId": track_file.get("trackId"),
+        "trackIds": list(track_ids),
+    }
+
+
+def slim_manual(row: dict) -> dict:
+    album = row.get("album") if isinstance(row.get("album"), dict) else None
+    tracks = []
+    raw_tracks = row.get("tracks") if isinstance(row.get("tracks"), list) else []
+    for item in raw_tracks:
+        if isinstance(item, dict) and item.get("id") is not None:
+            tracks.append({"id": item.get("id"), "title": item.get("title") or ""})
+    track = row.get("track") if isinstance(row.get("track"), dict) else None
+    return {
+        "path": row.get("path") or "",
+        "relativePath": row.get("relativePath") or "",
+        "albumId": row.get("albumId") or (album.get("id") if album else None),
+        "album": {"id": album.get("id")} if album else None,
+        "tracks": tracks,
+        "track": {"id": track.get("id")} if track and track.get("id") is not None else None,
+    }
+
+
+def slim_queue(record: dict) -> dict:
+    return {
+        "outputPath": record.get("outputPath") or "",
+        "downloadFolder": record.get("downloadFolder") or "",
+        "path": record.get("path") or "",
+        "folder": record.get("folder") or "",
+    }
+
+
+def slim_command(cmd: dict) -> dict:
+    return {
+        "name": cmd.get("name") or cmd.get("commandName") or "",
+        "status": cmd.get("status") or "",
+    }
+
+
+def index_albums(view: "_InstanceView") -> None:
+    view.album_by_id = {}
+    view.album_by_mb = {}
+    view.album_by_name = {}
+    for album in view.albums:
+        try:
+            album_id = int(album.get("id"))
+        except (TypeError, ValueError):
+            continue
+        view.album_by_id[album_id] = album
+        keys = {
+            str(album.get("foreignAlbumId") or "").casefold(),
+            str(album.get("foreignReleaseId") or "").casefold(),
+        }
+        for item in album.get("releases") or []:
+            if isinstance(item, dict):
+                keys.add(str(item.get("foreignReleaseId") or "").casefold())
+        for key in keys:
+            if key:
+                view.album_by_mb.setdefault(key, []).append(album)
+        name_key = (_album_artist(album).casefold(), str(album.get("title") or "").casefold())
+        if name_key[0] and name_key[1]:
+            view.album_by_name.setdefault(name_key, []).append(album)
+
+
 def _album_ids_from_tags(ids: TagIds) -> set[str]:
     return {item for item in (ids.release_ids | ids.group_ids) if item}
 
 
-def _match_album(albums: list[dict], ids: TagIds, hint_artist: str, hint_album: str) -> dict | None:
+def _match_album(albums: list[dict], ids: TagIds, hint_artist: str, hint_album: str, view: "_InstanceView | None" = None) -> dict | None:
     wanted = _album_ids_from_tags(ids)
-    hits = []
+    hits: list[dict] = []
+    seen: set[int] = set()
     if wanted:
-        for album in albums:
+        pool = []
+        if view is not None and view.album_by_mb:
+            for key in wanted:
+                pool.extend(view.album_by_mb.get(key, []))
+        else:
+            pool = list(albums)
+        for album in pool:
+            try:
+                album_id = int(album.get("id"))
+            except (TypeError, ValueError):
+                album_id = id(album)
+            if album_id in seen:
+                continue
+            seen.add(album_id)
             group = str(album.get("foreignAlbumId") or "").casefold()
             release = str(album.get("foreignReleaseId") or "").casefold()
             releases = album.get("releases") if isinstance(album.get("releases"), list) else []
@@ -731,11 +878,14 @@ def _match_album(albums: list[dict], ids: TagIds, hint_artist: str, hint_album: 
     artist = (hint_artist or "").casefold()
     title = (hint_album or "").casefold()
     if artist and title:
-        named = [
-            album
-            for album in albums
-            if _album_artist(album).casefold() == artist and str(album.get("title") or "").casefold() == title
-        ]
+        if view is not None and view.album_by_name:
+            named = list(view.album_by_name.get((artist, title), []))
+        else:
+            named = [
+                album
+                for album in albums
+                if _album_artist(album).casefold() == artist and str(album.get("title") or "").casefold() == title
+            ]
         if len(named) == 1:
             return named[0]
     return None
@@ -902,21 +1052,47 @@ class CleanupScanner:
             protected |= self._bridge_folder_names(grabs, root)
             files = self._walk(root)
             total = max(1, len(files))
+            by_album: dict[Path, list[Path]] = {}
             audio_by_album: dict[Path, list[Path]] = {}
+            audio_folders: set[str] = set()
             for path in files:
                 album = album_folder_for(path, root)
+                by_album.setdefault(album, []).append(path)
                 audio_by_album.setdefault(album, [])
                 if path.suffix.lower() in AUDIO_EXT:
                     audio_by_album[album].append(path)
+                    audio_folders.add(str(path.parent))
+            for view in views:
+                view.audio_folders = set(audio_folders)
             judged: dict[Path, CleanupItem] = {}
+            last_progress = 0.0
             for index, path in enumerate(files, start=1):
                 if should_cancel is not None and should_cancel():
                     result.cancelled = True
                     result.error = "Scan cancelled"
                     return result
+                if index % _YIELD_EVERY == 0:
+                    time.sleep(0)
                 if on_progress is not None:
-                    on_progress(index, total, path.name)
+                    now = time.monotonic()
+                    if index == total or (now - last_progress) >= _PROGRESS_INTERVAL:
+                        on_progress(index, total, path.name)
+                        last_progress = now
                 if path.suffix.lower() not in AUDIO_EXT:
+                    continue
+                album = album_folder_for(path, root)
+                if protect_all or folder_is_protected(album, protected):
+                    judged[path] = CleanupItem(
+                        path=path,
+                        folder=path.parent,
+                        group=self._group_for(path, root),
+                        kind="audio",
+                        candidate=False,
+                        checked=False,
+                        size=(file_stat(path).size if file_stat(path) else 0),
+                        stat=file_stat(path),
+                        reason="Active work",
+                    )
                     continue
                 judged[path] = self._judge_audio(
                     path,
@@ -926,15 +1102,13 @@ class CleanupScanner:
                     protected=protected,
                 )
             items: list[CleanupItem] = []
-            albums = sorted(audio_by_album, key=lambda item: str(item).casefold())
-            extra_albums = {album_folder_for(path, root) for path in files}
-            for album in sorted(extra_albums | set(albums), key=lambda item: str(item).casefold()):
+            for album in sorted(by_album, key=lambda item: str(item).casefold()):
                 audio_items = [judged[path] for path in audio_by_album.get(album, []) if path in judged]
                 all_audio_matched = bool(audio_items) and all(item.candidate for item in audio_items)
                 for item in audio_items:
                     items.append(item)
-                for path in files:
-                    if album_folder_for(path, root) != album or path.suffix.lower() in AUDIO_EXT:
+                for path in by_album.get(album, []):
+                    if path.suffix.lower() in AUDIO_EXT:
                         continue
                     items.append(
                         self._judge_sidecar(
@@ -1001,26 +1175,26 @@ class CleanupScanner:
                 albums = view.client.albums()
             except Exception:
                 return "Lidarr unreachable"
-            view.albums = albums if isinstance(albums, list) else []
+            raw_albums = albums if isinstance(albums, list) else []
+            view.albums = [slim_album(item) for item in raw_albums if isinstance(item, dict)]
+            del raw_albums
+            index_albums(view)
             try:
-                view.queue = view.client.queue_records()
-                view.commands = view.client.commands()
+                raw_queue = view.client.queue_records()
+                raw_commands = view.client.commands()
             except Exception:
                 return "Lidarr unreachable"
-            if any(str(cmd.get("status") or "").casefold() in {"queued", "started", "running"} for cmd in view.commands if isinstance(cmd, dict)):
-                # Running commands protect the scan root; handled as protect_all via names of every folder.
-                pass
+            view.queue = [slim_queue(item) for item in raw_queue if isinstance(item, dict)]
+            view.commands = [slim_command(item) for item in raw_commands if isinstance(item, dict)]
+            del raw_queue
+            del raw_commands
         return ""
 
     def _queue_folder_names(self, views: list[_InstanceView], root: Path) -> set[str]:
         names: set[str] = set()
         remote = str(getattr(self.cfg, "bridge_remote_path", "") or "")
         for view in views:
-            running = any(
-                str(cmd.get("status") or "").casefold() in {"queued", "started", "running"}
-                for cmd in view.commands
-                if isinstance(cmd, dict)
-            )
+            running = any(command_moves_files(cmd) for cmd in view.commands)
             if running:
                 try:
                     for child in root.iterdir():
@@ -1058,7 +1232,11 @@ class CleanupScanner:
 
     def _walk(self, root: Path) -> list[Path]:
         found: list[Path] = []
+        walked = 0
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            walked += 1
+            if walked % _YIELD_EVERY == 0:
+                time.sleep(0)
             current = Path(dirpath)
             kept_dirs = []
             for name in dirnames:
@@ -1082,7 +1260,7 @@ class CleanupScanner:
 
     def _group_for(self, path: Path, root: Path) -> str:
         try:
-            rel = path.resolve().relative_to(root.resolve())
+            rel = Path(os.path.abspath(path)).relative_to(Path(os.path.abspath(root)))
         except (ValueError, OSError):
             rel = Path(path.name)
         if rel.parts and rel.parts[0].casefold() == "review":
@@ -1109,10 +1287,25 @@ class CleanupScanner:
             out.append(item)
         return out
 
+    def _folder_has_audio(self, folder: Path) -> bool:
+        try:
+            for child in folder.iterdir():
+                if child.is_file() and not child.is_symlink() and child.suffix.lower() in AUDIO_EXT:
+                    return True
+        except OSError:
+            return False
+        return False
+
     def _manualimport(self, view: _InstanceView, folder: Path) -> list[dict] | None:
         key = str(folder)
         if key in view.manual:
             return view.manual[key]
+        if view.audio_folders and key not in view.audio_folders:
+            view.manual[key] = []
+            return []
+        if not self._folder_has_audio(folder):
+            view.manual[key] = []
+            return []
         last_error = False
         for mapped in self._mapped_folders(folder, view):
             try:
@@ -1121,8 +1314,9 @@ class CleanupScanner:
                 last_error = True
                 continue
             if isinstance(rows, list) and rows:
-                view.manual[key] = rows
-                return rows
+                slim = [slim_manual(item) for item in rows if isinstance(item, dict)]
+                view.manual[key] = slim
+                return slim
             if isinstance(rows, list) and not rows:
                 view.manual[key] = []
                 # try next mapping
@@ -1156,12 +1350,14 @@ class CleanupScanner:
     def _load_album(self, view: _InstanceView, album_id: int) -> tuple[list[dict], list[dict]] | None:
         if album_id not in view.tracks:
             try:
-                view.tracks[album_id] = view.client.tracks_for_album(album_id)
+                raw_tracks = view.client.tracks_for_album(album_id)
+                view.tracks[album_id] = [slim_track(item) for item in raw_tracks if isinstance(item, dict)]
             except Exception:
                 return None
         if album_id not in view.files:
             try:
-                view.files[album_id] = view.client.track_files_for_album(album_id)
+                raw_files = view.client.track_files_for_album(album_id)
+                view.files[album_id] = [slim_track_file(item) for item in raw_files if isinstance(item, dict)]
             except Exception:
                 return None
         return view.tracks[album_id], view.files[album_id]
@@ -1246,7 +1442,7 @@ class CleanupScanner:
 
     def _instance_verdict(self, view: _InstanceView, path: Path, tags: TagIds) -> dict | None:
         hint_artist, hint_album = _folder_hint(album_folder_for(path, Path(self.cfg.complete_dir)))
-        album = _match_album(view.albums, tags, hint_artist, hint_album)
+        album = _match_album(view.albums, tags, hint_artist, hint_album, view)
         manual_rows = self._manualimport(view, path.parent)
         if manual_rows is None:
             return None
@@ -1262,7 +1458,9 @@ class CleanupScanner:
             except (TypeError, ValueError):
                 album_id = None
             if album_id:
-                album = next((row for row in view.albums if int(row.get("id") or 0) == album_id), None)
+                album = view.album_by_id.get(album_id) or next(
+                    (row for row in view.albums if int(row.get("id") or 0) == album_id), None
+                )
         if album is None:
             return {"ok": False, "reason": "No matching album", "instance": view.name}
         try:

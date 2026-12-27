@@ -958,3 +958,76 @@ def test_library_inside_other_instance_scan_path_is_kept(tmp_path):
     assert library_inside_scan_root(lib_path, worker.cfg)
     worker.close()
     del library
+
+
+def test_refresh_artist_does_not_protect_complete_but_import_commands_do(tmp_path):
+    worker = make_worker(tmp_path)
+    folder = worker.cfg.complete_dir / "112 - Q Mike Slim Daron (2017)"
+    folder.mkdir()
+    leftover = aged(write_flac(folder / "Rolling.flac", recording=REC_A))
+    client = ready_client(tmp_path, leftover)
+    client.commands_data = [{"name": "RefreshArtist", "status": "started"}]
+    result = scan_with(worker, client)
+    assert result.items[0].reason != "Active work"
+    assert result.items[0].candidate
+
+    client.commands_data = [{"name": "RssSync", "status": "started"}]
+    result = scan_with(worker, client)
+    assert result.items[0].candidate
+
+    for name in ("DownloadedAlbumsScan", "ManualImport", "RenameArtist"):
+        client.commands_data = [{"name": name, "status": "started"}]
+        client.calls.clear()
+        result = scan_with(worker, client)
+        assert result.items[0].reason == "Active work"
+        assert not any(call[0] == "manualimport" for call in client.calls)
+    worker.close()
+
+
+def test_empty_and_protected_folders_skip_manualimport(tmp_path):
+    worker = make_worker(tmp_path)
+    empty = worker.cfg.complete_dir / "Empty Album"
+    empty.mkdir()
+    art = worker.cfg.complete_dir / "Art Only"
+    art.mkdir()
+    (art / "cover.jpg").write_bytes(b"img")
+    folder = worker.cfg.complete_dir / "Adele - 21"
+    folder.mkdir()
+    leftover = aged(write_flac(folder / "Rolling.flac", recording=REC_A))
+    client = ready_client(tmp_path, leftover)
+    result = scan_with(worker, client)
+    folders = [call[1] for call in client.calls if call[0] == "manualimport"]
+    assert folders
+    assert not any("Empty Album" in item or "Art Only" in item for item in folders)
+    assert result.items
+
+    client.calls.clear()
+    worker.store.upsert(10, "Adele", "21", "staged", "not-a-path")
+    result = scan_with(worker, client)
+    assert next(item for item in result.items if item.path == leftover).reason == "Active work"
+    assert not any(call[0] == "manualimport" for call in client.calls)
+    worker.close()
+
+
+def test_large_scan_stays_linear_and_drops_raw_payloads(tmp_path):
+    worker = make_worker(tmp_path)
+    for index in range(1000):
+        folder = worker.cfg.complete_dir / f"Artist - Album {index}"
+        folder.mkdir()
+        aged(write_flac(folder / "01.flac", recording=REC_A))
+    client = FakeLidarr(
+        albums=[album_row()],
+        tracks={10: [track_row()]},
+        files={10: [file_row(library_copy(tmp_path))]},
+        roots=[{"path": str(tmp_path / "library")}],
+        manual={},
+    )
+    started = time.time()
+    result = scan_with(worker, client)
+    elapsed = time.time() - started
+    assert result.error == ""
+    assert len(result.items) == 1000
+    assert elapsed < 45
+    manual_calls = [call for call in client.calls if call[0] == "manualimport"]
+    assert len(manual_calls) <= 3000
+    worker.close()

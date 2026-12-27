@@ -3796,19 +3796,36 @@ class DesktopApp(tk.Tk):
         self.cleanup_banner_label.pack(anchor="w", pady=(0, self.px(8)))
         holder = ttk.Frame(parent, style="Main.TFrame")
         holder.pack(fill="both", expand=True)
-        self.cleanup_canvas = tk.Canvas(holder, highlightthickness=0, bd=0)
-        scroll = ttk.Scrollbar(holder, orient="vertical", command=self.cleanup_canvas.yview)
-        self.cleanup_canvas.configure(yscrollcommand=scroll.set)
-        self.cleanup_canvas.pack(side="left", fill="both", expand=True)
+        columns = ("check", "file", "artist", "album", "reason", "quality", "size")
+        self.cleanup_tree = ttk.Treeview(holder, columns=columns, show="tree headings", selectmode="browse")
+        self.cleanup_tree.heading("#0", text="Folder")
+        self.cleanup_tree.heading("check", text="")
+        self.cleanup_tree.heading("file", text="File")
+        self.cleanup_tree.heading("artist", text="Artist")
+        self.cleanup_tree.heading("album", text="Album")
+        self.cleanup_tree.heading("reason", text="Reason")
+        self.cleanup_tree.heading("quality", text="Quality")
+        self.cleanup_tree.heading("size", text="Size")
+        self.cleanup_tree.column("#0", width=self.px(220), stretch=False)
+        self.cleanup_tree.column("check", width=self.px(36), stretch=False)
+        self.cleanup_tree.column("file", width=self.px(180), stretch=False)
+        self.cleanup_tree.column("artist", width=self.px(140), stretch=False)
+        self.cleanup_tree.column("album", width=self.px(160), stretch=False)
+        self.cleanup_tree.column("reason", width=self.px(220))
+        self.cleanup_tree.column("quality", width=self.px(120), stretch=False)
+        self.cleanup_tree.column("size", width=self.px(80), stretch=False)
+        scroll = ttk.Scrollbar(holder, orient="vertical", command=self.cleanup_tree.yview)
+        self.cleanup_tree.configure(yscrollcommand=scroll.set)
+        self.cleanup_tree.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
-        self.cleanup_list = ttk.Frame(self.cleanup_canvas, style="Main.TFrame")
-        self._cleanup_window = self.cleanup_canvas.create_window((0, 0), window=self.cleanup_list, anchor="nw")
-        self.cleanup_list.bind("<Configure>", lambda _event: self.cleanup_canvas.configure(scrollregion=self.cleanup_canvas.bbox("all")))
-        self.cleanup_canvas.bind("<Configure>", lambda event: self.cleanup_canvas.itemconfigure(self._cleanup_window, width=event.width))
+        self.cleanup_tree.bind("<Button-1>", self._cleanup_tree_click)
+        self.cleanup_list = self.cleanup_tree
         self._cleanup_scan = None
-        self._cleanup_vars: dict[str, tk.BooleanVar] = {}
+        self._cleanup_checked: set[str] = set()
+        self._cleanup_rows: dict[str, object] = {}
         self._cleanup_cancel = threading.Event()
         self._cleanup_busy = False
+        self._cleanup_progress_at = 0.0
         self.cleanup_cancel_btn.state(["disabled"])
 
     def _cleanup_page_shown(self) -> None:
@@ -3834,8 +3851,13 @@ class DesktopApp(tk.Tk):
             scanner = CleanupScanner(cfg, worker)
 
             def progress(done: int, total: int, name: str) -> None:
-                if alive.is_set():
-                    self._post(lambda: self._cleanup_progress(done, total, name))
+                if not alive.is_set():
+                    return
+                now = time.monotonic()
+                if done < total and (now - self._cleanup_progress_at) < 0.25:
+                    return
+                self._cleanup_progress_at = now
+                self._post(lambda: self._cleanup_progress(done, total, name))
 
             result = scanner.scan(on_progress=progress, should_cancel=cancel.is_set)
             if not alive.is_set():
@@ -3882,49 +3904,89 @@ class DesktopApp(tk.Tk):
             self.cleanup_delete_btn.configure(text="Delete Selected")
 
     def _clear_cleanup_list(self) -> None:
-        for child in self.cleanup_list.winfo_children():
-            child.destroy()
-        self._cleanup_vars = {}
+        tree = getattr(self, "cleanup_tree", None)
+        if tree is not None:
+            tree.delete(*tree.get_children())
+        self._cleanup_checked = set()
+        self._cleanup_rows = {}
         button = getattr(self, "cleanup_delete_btn", None)
         if button is not None:
             button.state(["disabled"])
 
     def _paint_cleanup(self, result) -> None:
         self._clear_cleanup_list()
+        tree = self.cleanup_tree
         groups = (("leftover", "Imported leftovers"), ("review", "Review"))
         for key, title in groups:
             rows = [item for item in result.items if item.group == key]
             if not rows:
                 continue
-            ttk.Label(self.cleanup_list, text=title, style="PageTitle.TLabel").pack(anchor="w", pady=(self.px(8), self.px(4)))
+            group_id = tree.insert("", "end", text=title, open=True, values=("", "", "", "", "", "", ""))
             folders: dict[str, list] = {}
             for item in rows:
                 folders.setdefault(str(item.folder), []).append(item)
+            kept_total = 0
             for folder, items in folders.items():
-                ttk.Label(self.cleanup_list, text=folder, style="Muted.TLabel").pack(anchor="w")
-                for item in items:
-                    var = tk.BooleanVar(value=bool(item.checked and item.candidate))
-                    var.trace_add("write", lambda *_args: self._sync_cleanup_delete_btn())
-                    self._cleanup_vars[str(item.path)] = var
-                    line = ttk.Frame(self.cleanup_list, style="Main.TFrame")
-                    line.pack(fill="x", pady=1)
-                    box = ttk.Checkbutton(line, variable=var)
-                    box.pack(side="left")
-                    if not item.candidate:
-                        box.state(["disabled"])
-                    detail = (
-                        f"{item.path.name}  ·  {item.artist or '—'} — {item.album or '—'}  ·  "
-                        f"{item.reason}  ·  {item.quality or '—'}  ·  {format_size(item.size)}"
+                candidates = [item for item in items if item.candidate]
+                kept = [item for item in items if not item.candidate]
+                kept_total += len(kept)
+                if not candidates:
+                    continue
+                folder_id = tree.insert(group_id, "end", text=folder, open=False, values=("", "", "", "", "", "", ""))
+                for item in candidates:
+                    path_key = str(item.path)
+                    checked = bool(item.checked and item.candidate)
+                    if checked:
+                        self._cleanup_checked.add(path_key)
+                    iid = tree.insert(
+                        folder_id,
+                        "end",
+                        text="",
+                        values=(
+                            "☑" if checked else "☐",
+                            item.path.name,
+                            item.artist or "—",
+                            item.album or "—",
+                            item.reason,
+                            item.quality or "—",
+                            format_size(item.size),
+                        ),
                     )
-                    ttk.Label(line, text=detail).pack(side="left", padx=(6, 0))
+                    self._cleanup_rows[iid] = item
+            if kept_total:
+                tree.insert(
+                    group_id,
+                    "end",
+                    text=f"Kept {kept_total} file(s)",
+                    open=False,
+                    values=("", "", "", "", "Unsure or protected files stay", "", ""),
+                )
+        self._sync_cleanup_delete_btn()
+
+    def _cleanup_tree_click(self, event) -> None:
+        tree = self.cleanup_tree
+        iid = tree.identify_row(event.y)
+        item = self._cleanup_rows.get(iid)
+        if item is None or not getattr(item, "candidate", False):
+            return
+        path_key = str(item.path)
+        if path_key in self._cleanup_checked:
+            self._cleanup_checked.discard(path_key)
+            mark = "☐"
+        else:
+            self._cleanup_checked.add(path_key)
+            mark = "☑"
+        values = list(tree.item(iid, "values"))
+        if values:
+            values[0] = mark
+            tree.item(iid, values=values)
         self._sync_cleanup_delete_btn()
 
     def _sync_cleanup_delete_btn(self) -> None:
         button = getattr(self, "cleanup_delete_btn", None)
         if button is None:
             return
-        checked = any(var.get() for var in self._cleanup_vars.values())
-        button.state(["!disabled"] if checked else ["disabled"])
+        button.state(["!disabled"] if self._cleanup_checked else ["disabled"])
 
     def delete_cleanup_selected(self) -> None:
         scan = self._cleanup_scan
@@ -3937,8 +3999,7 @@ class DesktopApp(tk.Tk):
         chosen = []
         chosen_size = 0
         for item in scan.items:
-            var = self._cleanup_vars.get(str(item.path))
-            if var is not None and var.get() and item.candidate:
+            if str(item.path) in self._cleanup_checked and item.candidate:
                 chosen.append(item.path)
                 chosen_size += int(item.size or 0)
         if not chosen:
