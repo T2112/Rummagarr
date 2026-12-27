@@ -156,6 +156,18 @@ class LidarrClient:
     def albums(self) -> list[dict[str, Any]]:
         return self._get("/album") or []
 
+    def artists(self) -> list[dict[str, Any]]:
+        payload = self._get("/artist") or []
+        return payload if isinstance(payload, list) else []
+
+    def album_by_id(self, album_id: int) -> dict[str, Any] | None:
+        payload = self._get(f"/album/{int(album_id)}")
+        return payload if isinstance(payload, dict) else None
+
+    def albums_by_foreign_id(self, foreign_album_id: str) -> list[dict[str, Any]]:
+        payload = self._get("/album", params={"foreignAlbumId": foreign_album_id}) or []
+        return payload if isinstance(payload, list) else []
+
     def root_folders(self) -> list[dict[str, Any]]:
         payload = self._get("/rootfolder") or []
         return payload if isinstance(payload, list) else []

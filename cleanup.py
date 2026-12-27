@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import sqlite3
+import stat
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -95,6 +96,10 @@ _ID3_TXXX = {
 
 class CleanupError(RuntimeError):
     """Scan or removal cannot proceed."""
+
+
+class CleanupCancelled(CleanupError):
+    """The scan was cancelled."""
 
 
 @dataclass
@@ -615,7 +620,7 @@ def album_folder_for(path: Path, root: Path) -> Path:
     return Path(root) / parts[0]
 
 
-def library_inside_scan_root(library_path: str, cfg) -> bool:
+def library_inside_scan_root(library_path: str, cfg, extra_roots: list[str] | None = None) -> bool:
     """True when a Lidarr library file sits in the imports folder."""
     text = (library_path or "").strip()
     if not text:
@@ -646,6 +651,18 @@ def library_inside_scan_root(library_path: str, cfg) -> bool:
                 return True
         except OSError:
             continue
+        for extra in extra_roots or []:
+            extra_text = str(extra or "").strip()
+            if not extra_text or not _overlap(Path(extra_text), root):
+                continue
+            extra_fold = _fold_path(extra_text)
+            if folded == extra_fold or folded.startswith(extra_fold + "\\"):
+                return True
+            try:
+                if _is_relative_to(Path(form), Path(extra_text)) or _paths_equal(form, extra_text):
+                    return True
+            except OSError:
+                continue
     return False
 
 
@@ -716,6 +733,12 @@ class _InstanceView:
         self.album_by_id: dict[int, dict] = {}
         self.album_by_mb: dict[str, list[dict]] = {}
         self.album_by_name: dict[tuple[str, str], list[dict]] = {}
+        self.artists: list[dict] = []
+        self.artist_by_name: dict[str, dict] = {}
+        self.artist_paths: list[str] = []
+        self.mb_queried: set[str] = set()
+        self.album_id_misses: set[int] = set()
+        self.artist_albums_queried: set[int] = set()
         self.roots: list[str] = []
         self.tracks: dict[int, list[dict]] = {}
         self.files: dict[int, list[dict]] = {}
@@ -752,6 +775,17 @@ def command_moves_files(cmd: dict) -> bool:
     return name not in _SAFE_COMMANDS
 
 
+def slim_artist(artist: dict) -> dict:
+    return {
+        "id": artist.get("id"),
+        "foreignArtistId": artist.get("foreignArtistId") or "",
+        "artistName": artist.get("artistName") or "",
+        "sortName": artist.get("sortName") or "",
+        "path": artist.get("path") or "",
+        "rootFolderPath": artist.get("rootFolderPath") or "",
+    }
+
+
 def slim_album(album: dict) -> dict:
     artist = _album_artist(album)
     releases = []
@@ -767,6 +801,8 @@ def slim_album(album: dict) -> dict:
         "artistName": artist,
         "artist": {"artistName": artist},
         "releases": releases,
+        "path": album.get("path") or "",
+        "artistId": album.get("artistId") or (album.get("artist") or {}).get("id") if isinstance(album.get("artist"), dict) else album.get("artistId"),
     }
 
 
@@ -1055,7 +1091,7 @@ class CleanupScanner:
         views: list[_InstanceView] = []
         try:
             views = self._open_instances()
-            refuse = self._preflight(views, root)
+            refuse = self._preflight(views, root, on_progress=on_progress, should_cancel=should_cancel)
             if refuse:
                 result.error = refuse
                 return result
@@ -1068,7 +1104,7 @@ class CleanupScanner:
             protected |= current_album_folder_names(self.worker)
             protected |= self._queue_folder_names(views, root)
             protected |= self._bridge_folder_names(grabs, root)
-            files = self._walk(root)
+            files = self._walk(root, on_progress=on_progress, should_cancel=should_cancel)
             total = max(1, len(files))
             by_album: dict[Path, list[Path]] = {}
             audio_by_album: dict[Path, list[Path]] = {}
@@ -1143,6 +1179,10 @@ class CleanupScanner:
         except LidarrUnreachable:
             result.error = "Lidarr unreachable"
             return result
+        except CleanupCancelled:
+            result.cancelled = True
+            result.error = "Scan cancelled"
+            return result
         except CleanupError as exc:
             result.error = str(exc)
             return result
@@ -1169,10 +1209,21 @@ class CleanupScanner:
             raise CleanupError("No Lidarr instance is configured")
         return views
 
-    def _preflight(self, views: list[_InstanceView], root: Path) -> str:
+    def _preflight(
+        self,
+        views: list[_InstanceView],
+        root: Path,
+        *,
+        on_progress: Callable[[int, int, str], None] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
+    ) -> str:
         if not root.is_dir():
             return "The complete folder is missing."
-        for view in views:
+        for index, view in enumerate(views, start=1):
+            if should_cancel is not None and should_cancel():
+                raise CleanupCancelled()
+            if on_progress is not None:
+                on_progress(index, max(1, len(views)), f"Reading Lidarr {view.name}")
             try:
                 view.client.ping()
             except Exception:
@@ -1184,29 +1235,111 @@ class CleanupScanner:
             if not isinstance(roots, list) or not roots:
                 return "Could not read Lidarr root folders."
             view.roots = [str(item.get("path") or "") for item in roots if isinstance(item, dict)]
+            del roots
             if not any(view.roots):
                 return "Could not read Lidarr root folders."
             for folder in view.roots:
                 if folder and _overlap(root, Path(folder)):
                     return "The complete folder overlaps a Lidarr root folder."
             try:
-                albums = view.client.albums()
+                artists = view.client.artists()
             except Exception:
                 return "Lidarr unreachable"
-            raw_albums = albums if isinstance(albums, list) else []
-            view.albums = [slim_album(item) for item in raw_albums if isinstance(item, dict)]
-            del raw_albums
-            index_albums(view)
+            slimmed = [slim_artist(item) for item in artists if isinstance(item, dict)]
+            del artists
+            view.artists = slimmed
+            view.artist_by_name = {}
+            view.artist_paths = []
+            for artist in view.artists:
+                name = str(artist.get("artistName") or "").casefold()
+                if name and name not in view.artist_by_name:
+                    view.artist_by_name[name] = artist
+                path = str(artist.get("path") or "")
+                if path:
+                    view.artist_paths.append(path)
+                    if _overlap(root, Path(path)):
+                        return "The complete folder overlaps a Lidarr root folder."
+            view.albums = []
+            view.album_by_id = {}
+            view.album_by_mb = {}
+            view.album_by_name = {}
+            view.mb_queried = set()
+            view.album_id_misses = set()
+            view.artist_albums_queried = set()
             try:
-                raw_queue = view.client.queue_records()
-                raw_commands = view.client.commands()
+                queue = view.client.queue_records()
+                commands = view.client.commands()
             except Exception:
                 return "Lidarr unreachable"
-            view.queue = [slim_queue(item) for item in raw_queue if isinstance(item, dict)]
-            view.commands = [slim_command(item) for item in raw_commands if isinstance(item, dict)]
-            del raw_queue
-            del raw_commands
+            view.queue = [slim_queue(item) for item in queue if isinstance(item, dict)]
+            view.commands = [slim_command(item) for item in commands if isinstance(item, dict)]
+            del queue
+            del commands
+            time.sleep(0)
         return ""
+
+    def _guard_roots(self, view: _InstanceView) -> list[str]:
+        return list(view.roots) + list(view.artist_paths)
+
+    def _cache_album(self, view: _InstanceView, album: dict) -> dict:
+        view.albums.append(album)
+        index_albums(view)
+        return album
+
+    def _albums_for_foreign_id(self, view: _InstanceView, foreign_id: str) -> list[dict]:
+        key = (foreign_id or "").casefold()
+        if not key:
+            return []
+        if key not in view.mb_queried:
+            view.mb_queried.add(key)
+            payload = view.client.albums_by_foreign_id(foreign_id)
+            rows = payload if isinstance(payload, list) else []
+            del payload
+            for item in rows:
+                if isinstance(item, dict):
+                    slim = slim_album(item)
+                    if slim.get("id") not in view.album_by_id:
+                        self._cache_album(view, slim)
+            del rows
+        return list(view.album_by_mb.get(key, []))
+
+    def _album_for_id(self, view: _InstanceView, album_id: int) -> dict | None:
+        if album_id in view.album_by_id:
+            return view.album_by_id[album_id]
+        if album_id in view.album_id_misses:
+            return None
+        payload = view.client.album_by_id(album_id)
+        if not isinstance(payload, dict) or not payload.get("id"):
+            view.album_id_misses.add(album_id)
+            return None
+        slim = slim_album(payload)
+        del payload
+        return self._cache_album(view, slim)
+
+    def _albums_for_artist_name(self, view: _InstanceView, artist_name: str) -> list[dict]:
+        artist = view.artist_by_name.get((artist_name or "").casefold())
+        if not artist:
+            return []
+        try:
+            artist_id = int(artist.get("id"))
+        except (TypeError, ValueError):
+            return []
+        if artist_id not in view.artist_albums_queried:
+            view.artist_albums_queried.add(artist_id)
+            payload = view.client.albums_for_artist(artist_id)
+            rows = payload if isinstance(payload, list) else []
+            del payload
+            for item in rows:
+                if isinstance(item, dict):
+                    slim = slim_album(item)
+                    if slim.get("id") not in view.album_by_id:
+                        self._cache_album(view, slim)
+            del rows
+        return [
+            album
+            for album in view.albums
+            if int(album.get("artistId") or 0) == artist_id
+        ]
 
     def _queue_folder_names(self, views: list[_InstanceView], root: Path) -> set[str]:
         names: set[str] = set()
@@ -1248,31 +1381,82 @@ class CleanupScanner:
             names.add(album_folder_for(folder, root).name.casefold())
         return names
 
-    def _walk(self, root: Path) -> list[Path]:
+    def _entry_is_reparse(self, entry: os.DirEntry) -> bool:
+        try:
+            if entry.is_symlink():
+                return True
+        except OSError:
+            return True
+        if os.name == "nt":
+            try:
+                info = entry.stat(follow_symlinks=False)
+                attrs = getattr(info, "st_file_attributes", 0)
+                if attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+                    return True
+            except OSError:
+                return True
+        return False
+
+    def _walk(
+        self,
+        root: Path,
+        *,
+        on_progress: Callable[[int, int, str], None] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
+    ) -> list[Path]:
         found: list[Path] = []
-        walked = 0
-        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-            walked += 1
-            if walked % _YIELD_EVERY == 0:
-                time.sleep(0)
-            current = Path(dirpath)
-            kept_dirs = []
-            for name in dirnames:
-                child = current / name
-                if child.is_symlink():
-                    continue
-                kept_dirs.append(name)
-            dirnames[:] = kept_dirs
-            for name in filenames:
-                path = current / name
-                if path.is_symlink():
-                    continue
-                if not contained_in_root(root, path) and path.parent != root:
-                    if not _is_relative_to(path, root):
+        stack = [str(root)]
+        folders = 0
+        files_seen = 0
+        last_progress = 0.0
+        while stack:
+            if should_cancel is not None and should_cancel():
+                raise CleanupCancelled()
+            current = stack.pop()
+            folders += 1
+            try:
+                iterator = os.scandir(current)
+            except OSError:
+                continue
+            with iterator:
+                seen = 0
+                for entry in iterator:
+                    seen += 1
+                    if seen % 50 == 0:
+                        if should_cancel is not None and should_cancel():
+                            raise CleanupCancelled()
+                        time.sleep(0)
+                    if self._entry_is_reparse(entry):
                         continue
-                suffix = path.suffix.lower()
-                if suffix in AUDIO_EXT or suffix in SIDECAR_EXT:
-                    found.append(path)
+                    try:
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                        is_file = entry.is_file(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if is_dir:
+                        stack.append(entry.path)
+                        continue
+                    if not is_file:
+                        continue
+                    files_seen += 1
+                    suffix = Path(entry.name).suffix.lower()
+                    if suffix in AUDIO_EXT or suffix in SIDECAR_EXT:
+                        found.append(Path(entry.path))
+            now = time.monotonic()
+            if on_progress is not None and (now - last_progress) >= _PROGRESS_INTERVAL:
+                on_progress(
+                    folders,
+                    max(folders, 1),
+                    f"Scanning folders... ({folders} folders, {files_seen} files)",
+                )
+                last_progress = now
+            time.sleep(0)
+        if on_progress is not None:
+            on_progress(
+                folders,
+                max(folders, 1),
+                f"Scanning folders... ({folders} folders, {files_seen} files)",
+            )
         found.sort(key=lambda item: str(item).casefold())
         return found
 
@@ -1370,12 +1554,14 @@ class CleanupScanner:
             try:
                 raw_tracks = view.client.tracks_for_album(album_id)
                 view.tracks[album_id] = [slim_track(item) for item in raw_tracks if isinstance(item, dict)]
+                del raw_tracks
             except Exception:
                 return None
         if album_id not in view.files:
             try:
                 raw_files = view.client.track_files_for_album(album_id)
                 view.files[album_id] = [slim_track_file(item) for item in raw_files if isinstance(item, dict)]
+                del raw_files
             except Exception:
                 return None
         return view.tracks[album_id], view.files[album_id]
@@ -1431,7 +1617,10 @@ class CleanupScanner:
         if seeing == 0 or not votes:
             item.reason = "No Lidarr instance confirmed this file"
             return item
-        if any(library_inside_scan_root(str(vote.get("library_path") or ""), self.cfg) for vote in votes):
+        extra_roots = []
+        for view in views:
+            extra_roots.extend(self._guard_roots(view))
+        if any(library_inside_scan_root(str(vote.get("library_path") or ""), self.cfg, extra_roots) for vote in votes):
             item.reason = "Library file is inside the complete folder"
             first = votes[0]
             item.artist = first.get("artist") or ""
@@ -1460,6 +1649,11 @@ class CleanupScanner:
 
     def _instance_verdict(self, view: _InstanceView, path: Path, tags: TagIds) -> dict | None:
         hint_artist, hint_album = _folder_hint(album_folder_for(path, Path(self.cfg.complete_dir)))
+        for foreign_id in _album_ids_from_tags(tags):
+            try:
+                self._albums_for_foreign_id(view, foreign_id)
+            except Exception:
+                return None
         album = _match_album(view.albums, tags, hint_artist, hint_album, view)
         manual_rows = self._manualimport(view, path.parent)
         if manual_rows is None:
@@ -1476,9 +1670,16 @@ class CleanupScanner:
             except (TypeError, ValueError):
                 album_id = None
             if album_id:
-                album = view.album_by_id.get(album_id) or next(
-                    (row for row in view.albums if int(row.get("id") or 0) == album_id), None
-                )
+                try:
+                    album = self._album_for_id(view, album_id)
+                except Exception:
+                    return None
+        if album is None and hint_artist and hint_album:
+            try:
+                self._albums_for_artist_name(view, hint_artist)
+            except Exception:
+                return None
+            album = _match_album(view.albums, tags, hint_artist, hint_album, view)
         if album is None:
             return {"ok": False, "reason": "No matching album", "instance": view.name}
         try:
@@ -1534,7 +1735,7 @@ class CleanupScanner:
             return {"ok": False, "reason": "Lidarr track file is missing", "instance": view.name}
         if _paths_equal(library_path, path):
             return {"ok": False, "reason": "Library file is this leftover", "instance": view.name, "library_path": library_path, "artist": _album_artist(album), "album": album.get("title") or ""}
-        if library_inside_scan_root(library_path, self.cfg):
+        if library_inside_scan_root(library_path, self.cfg, self._guard_roots(view)):
             return {
                 "ok": False,
                 "reason": "Library file is inside the complete folder",
@@ -1807,7 +2008,10 @@ def remove_selected(
                         result.skipped.append((item.path, "Lidarr evidence changed"))
                         changed = True
                         break
-                    if library_inside_scan_root(library, cfg):
+                    extra_roots = []
+                    for view in views:
+                        extra_roots.extend(scanner._guard_roots(view))
+                    if library_inside_scan_root(library, cfg, extra_roots):
                         result.skipped.append((item.path, "Library file is inside the complete folder"))
                         changed = True
                         break

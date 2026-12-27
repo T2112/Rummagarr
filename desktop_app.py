@@ -3873,7 +3873,10 @@ class DesktopApp(tk.Tk):
     def _cleanup_progress(self, done: int, total: int, name: str) -> None:
         ceiling = max(1, int(total))
         self.cleanup_progress.configure(maximum=ceiling, value=min(int(done), ceiling))
-        self.cleanup_status.set(f"Scanning {done}/{total}: {name}")
+        if str(name).startswith("Scanning folders") or str(name).startswith("Reading Lidarr"):
+            self.cleanup_status.set(str(name))
+        else:
+            self.cleanup_status.set(f"Scanning {done}/{total}: {name}")
 
     def _cleanup_scan_finished(self, result) -> None:
         self._cleanup_busy = False

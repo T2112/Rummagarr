@@ -151,6 +151,55 @@ class FakeLidarr:
             raise RuntimeError("no albums")
         return list(self.albums_data)
 
+    def artists(self) -> list:
+        self.calls.append(("artist",))
+        if "artist" in self.fail:
+            raise RuntimeError("no artists")
+        seen = {}
+        for album in self.albums_data:
+            artist = album.get("artist") if isinstance(album.get("artist"), dict) else {}
+            artist_id = int(album.get("artistId") or artist.get("id") or 1)
+            name = artist.get("artistName") or album.get("artistName") or "Unknown"
+            seen[artist_id] = {
+                "id": artist_id,
+                "artistName": name,
+                "foreignArtistId": "",
+                "sortName": name,
+                "path": "",
+                "rootFolderPath": "",
+            }
+        return list(seen.values())
+
+    def album_by_id(self, album_id: int):
+        self.calls.append(("album_by_id", int(album_id)))
+        for album in self.albums_data:
+            if int(album.get("id") or 0) == int(album_id):
+                return dict(album)
+        return None
+
+    def albums_by_foreign_id(self, foreign_album_id: str) -> list:
+        self.calls.append(("album_foreign", foreign_album_id))
+        wanted = (foreign_album_id or "").casefold()
+        found = []
+        for album in self.albums_data:
+            keys = {
+                str(album.get("foreignAlbumId") or "").casefold(),
+                str(album.get("foreignReleaseId") or "").casefold(),
+            }
+            if wanted in keys:
+                found.append(dict(album))
+        return found
+
+    def albums_for_artist(self, artist_id: int) -> list:
+        self.calls.append(("album_artist", int(artist_id)))
+        found = []
+        for album in self.albums_data:
+            artist = album.get("artist") if isinstance(album.get("artist"), dict) else {}
+            current = int(album.get("artistId") or artist.get("id") or 1)
+            if current == int(artist_id):
+                found.append(dict(album))
+        return found
+
     def tracks_for_album(self, album_id: int) -> list:
         self.calls.append(("track", album_id))
         if "track" in self.fail:
@@ -189,7 +238,8 @@ def album_row(album_id=10, artist="Adele", title="21") -> dict:
         "title": title,
         "foreignAlbumId": GROUP,
         "foreignReleaseId": REL,
-        "artist": {"artistName": artist},
+        "artistId": 1,
+        "artist": {"id": 1, "artistName": artist},
         "releases": [{"foreignReleaseId": REL}],
     }
 
@@ -1030,4 +1080,99 @@ def test_large_scan_stays_linear_and_drops_raw_payloads(tmp_path):
     assert elapsed < 45
     manual_calls = [call for call in client.calls if call[0] == "manualimport"]
     assert len(manual_calls) <= 3000
+    worker.close()
+
+
+def test_scan_and_remove_never_fetch_unfiltered_albums(tmp_path, monkeypatch):
+    worker = make_worker(tmp_path)
+    folder = worker.cfg.complete_dir / "Adele - 21"
+    folder.mkdir()
+    leftover = aged(write_flac(folder / "Rolling.flac", recording=REC_A))
+    client = ready_client(tmp_path, leftover)
+    result = scan_with(worker, client)
+    assert result.items[0].candidate
+    assert not any(call[0] == "album" for call in client.calls)
+    assert any(call[0] == "artist" for call in client.calls)
+    worker.control.stop()
+    worker.step = Step(kind="idle")
+    monkeypatch.setattr("cleanup.recycle_bin_available", lambda _root: True)
+    result.delete_mode = "recycle"
+    monkeypatch.setattr("cleanup.recycle_precheck", lambda *args, **kwargs: None)
+    client.calls.clear()
+    remove_selected(
+        worker.cfg,
+        worker,
+        result,
+        [leftover],
+        clients={"Home": client},
+        recycler=lambda path, root: path.unlink(),
+        now=future_now,
+    )
+    assert not any(call[0] == "album" for call in client.calls)
+    worker.close()
+
+
+def test_lazy_album_lookups_cache_hits_and_misses(tmp_path):
+    worker = make_worker(tmp_path)
+    folder = worker.cfg.complete_dir / "Adele - 21"
+    folder.mkdir()
+    first = aged(write_flac(folder / "Rolling.flac", recording=REC_A))
+    second = aged(write_flac(folder / "Rolling2.flac", recording=REC_A))
+    client = ready_client(tmp_path, first)
+    client.manual[str(folder)].append({"path": str(second), "albumId": 10, "tracks": [{"id": 1}]})
+    result = scan_with(worker, client)
+    assert all(item.candidate for item in result.items if item.kind == "audio")
+    foreign = [call for call in client.calls if call[0] == "album_foreign"]
+    assert foreign
+    assert len(foreign) == len(set(foreign))
+    worker.close()
+
+    (tmp_path / "miss").mkdir()
+    worker = make_worker(tmp_path / "miss")
+    folder = worker.cfg.complete_dir / "Adele - 21"
+    folder.mkdir()
+    leftover = aged(write_flac(folder / "Rolling.flac", recording="", release="", group=""))
+    aged(write_flac(folder / "Rolling2.flac", recording="", release="", group=""))
+    client = ready_client(tmp_path / "miss", leftover, manual={str(folder): []})
+    result = scan_with(worker, client)
+    assert all(not item.candidate for item in result.items if item.kind == "audio")
+    artist_calls = [call for call in client.calls if call[0] == "album_artist"]
+    assert len(artist_calls) == 1
+    worker.close()
+
+
+def test_walk_cancels_reports_progress_and_skips_symlinks(tmp_path):
+    worker = make_worker(tmp_path)
+    root = worker.cfg.complete_dir
+    for index in range(8):
+        folder = root / f"Artist - Album {index}"
+        folder.mkdir()
+        aged(write_flac(folder / "01.flac", recording=REC_A))
+    outside = tmp_path / "outside.flac"
+    outside.write_bytes(b"x")
+    (root / "link.flac").symlink_to(outside)
+    scanner = CleanupScanner(worker.cfg, worker, clients={"Home": FakeLidarr()}, now=future_now)
+    progress = []
+    files = scanner._walk(root, on_progress=lambda done, total, name: progress.append(name))
+    assert all(path.name != "link.flac" for path in files)
+    assert any(path.suffix == ".flac" for path in files)
+    sized = next(path for path in files if path.suffix == ".flac")
+    assert sized.stat().st_size > 0
+    assert progress
+    assert any("Scanning folders" in name for name in progress)
+
+    seen = {"n": 0}
+
+    def should_cancel():
+        seen["n"] += 1
+        return seen["n"] > 2
+
+    started = time.time()
+    try:
+        scanner._walk(root, should_cancel=should_cancel)
+        cancelled = False
+    except Exception as exc:
+        cancelled = "cancel" in str(exc).casefold() or exc.__class__.__name__ == "CleanupCancelled"
+    assert cancelled
+    assert time.time() - started < 2
     worker.close()
