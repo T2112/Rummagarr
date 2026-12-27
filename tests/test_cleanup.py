@@ -129,6 +129,7 @@ class FakeLidarr:
         self.commands_data = list(commands or [])
         self.fail = set(fail or [])
         self.calls: list[tuple] = []
+        self.artists_data: list[dict] | None = None
 
     def close(self) -> None:
         return None
@@ -155,6 +156,8 @@ class FakeLidarr:
         self.calls.append(("artist",))
         if "artist" in self.fail:
             raise RuntimeError("no artists")
+        if self.artists_data is not None:
+            return [dict(item) for item in self.artists_data]
         seen = {}
         for album in self.albums_data:
             artist = album.get("artist") if isinstance(album.get("artist"), dict) else {}
@@ -169,6 +172,12 @@ class FakeLidarr:
                 "rootFolderPath": "",
             }
         return list(seen.values())
+
+    def _filtered_album(self, album: dict) -> dict:
+        row = dict(album)
+        row.pop("artist", None)
+        row.pop("artistName", None)
+        return row
 
     def album_by_id(self, album_id: int):
         self.calls.append(("album_by_id", int(album_id)))
@@ -187,7 +196,7 @@ class FakeLidarr:
                 str(album.get("foreignReleaseId") or "").casefold(),
             }
             if wanted in keys:
-                found.append(dict(album))
+                found.append(self._filtered_album(album))
         return found
 
     def albums_for_artist(self, artist_id: int) -> list:
@@ -197,7 +206,7 @@ class FakeLidarr:
             artist = album.get("artist") if isinstance(album.get("artist"), dict) else {}
             current = int(album.get("artistId") or artist.get("id") or 1)
             if current == int(artist_id):
-                found.append(dict(album))
+                found.append(self._filtered_album(album))
         return found
 
     def tracks_for_album(self, album_id: int) -> list:
@@ -1175,4 +1184,100 @@ def test_walk_cancels_reports_progress_and_skips_symlinks(tmp_path):
         cancelled = "cancel" in str(exc).casefold() or exc.__class__.__name__ == "CleanupCancelled"
     assert cancelled
     assert time.time() - started < 2
+    worker.close()
+
+
+def test_preflight_does_not_realpath_each_artist_under_root(tmp_path, monkeypatch):
+    worker = make_worker(tmp_path)
+    library = tmp_path / "library"
+    library.mkdir()
+    client = FakeLidarr(albums=[album_row()], roots=[{"path": str(library)}])
+    client.artists_data = [
+        {
+            "id": index,
+            "artistName": f"Artist {index}",
+            "foreignArtistId": "",
+            "sortName": f"Artist {index}",
+            "path": str(library / f"Artist {index}"),
+            "rootFolderPath": str(library),
+        }
+        for index in range(40)
+    ]
+    calls = []
+    real = os.path.realpath
+
+    def counting(path):
+        calls.append(str(path))
+        return real(path)
+
+    monkeypatch.setattr("cleanup.os.path.realpath", counting)
+    scanner = CleanupScanner(worker.cfg, worker, clients={"Home": client}, now=future_now)
+    views = scanner._open_instances()
+    refuse = scanner._preflight(views, worker.cfg.complete_dir)
+    assert refuse == ""
+    artist_realpath = [path for path in calls if "Artist " in path]
+    assert artist_realpath == []
+    assert len(calls) <= 6
+
+    overlap = FakeLidarr(albums=[album_row()], roots=[{"path": str(worker.cfg.complete_dir)}])
+    scanner = CleanupScanner(worker.cfg, worker, clients={"Home": overlap}, now=future_now)
+    views = scanner._open_instances()
+    refuse = scanner._preflight(views, worker.cfg.complete_dir)
+    assert "overlaps" in refuse
+    worker.close()
+
+
+def test_preflight_cancel_exits_promptly(tmp_path):
+    worker = make_worker(tmp_path)
+    library = tmp_path / "library"
+    library.mkdir()
+    client = FakeLidarr(albums=[album_row()], roots=[{"path": str(library)}])
+    client.artists_data = [
+        {
+            "id": index,
+            "artistName": f"Artist {index}",
+            "path": str(library / f"Artist {index}"),
+            "rootFolderPath": str(library),
+        }
+        for index in range(200)
+    ]
+    scanner = CleanupScanner(worker.cfg, worker, clients={"Home": client}, now=future_now)
+    views = scanner._open_instances()
+    started = time.time()
+    try:
+        scanner._preflight(views, worker.cfg.complete_dir, should_cancel=lambda: True)
+        cancelled = False
+    except Exception as exc:
+        cancelled = exc.__class__.__name__ == "CleanupCancelled"
+    assert cancelled
+    assert time.time() - started < 1
+    worker.close()
+
+
+def test_filtered_album_without_artist_uses_artist_map(tmp_path):
+    worker = make_worker(tmp_path)
+    folder = worker.cfg.complete_dir / "Adele - 21"
+    folder.mkdir()
+    leftover = aged(write_flac(folder / "Rolling.flac", recording=REC_A))
+    client = ready_client(tmp_path, leftover)
+    result = scan_with(worker, client)
+    assert result.items[0].candidate
+    assert result.items[0].artist == "Adele"
+    assert any(call[0] == "album_foreign" for call in client.calls)
+    worker.close()
+
+
+def test_duplicate_artist_names_fail_closed(tmp_path):
+    worker = make_worker(tmp_path)
+    folder = worker.cfg.complete_dir / "Adele - 21"
+    folder.mkdir()
+    leftover = aged(write_flac(folder / "Rolling.flac", recording="", release="", group=""))
+    client = ready_client(tmp_path, leftover, manual={str(folder): []})
+    client.artists_data = [
+        {"id": 1, "artistName": "Adele", "path": "", "rootFolderPath": ""},
+        {"id": 2, "artistName": "Adele", "path": "", "rootFolderPath": ""},
+    ]
+    result = scan_with(worker, client)
+    assert not result.items[0].candidate
+    assert not any(call[0] == "album_artist" for call in client.calls)
     worker.close()

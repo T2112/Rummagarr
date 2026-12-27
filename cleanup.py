@@ -177,6 +177,27 @@ def _fold_path(path: str | Path) -> str:
     return os.path.normcase(text)
 
 
+def _lexical_norm(path: str | Path) -> str:
+    text = os.path.normpath(str(path or ""))
+    return os.path.normcase(text).replace("/", "\\").rstrip("\\")
+
+
+def _lexical_overlap(left: str | Path, right: str | Path) -> bool:
+    a = _lexical_norm(left)
+    b = _lexical_norm(right)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    return a.startswith(b + "\\") or b.startswith(a + "\\")
+
+
+def _lexical_inside(path: str | Path, root: str | Path) -> bool:
+    a = _lexical_norm(path)
+    b = _lexical_norm(root)
+    return bool(a and b and (a == b or a.startswith(b + "\\")))
+
+
 def _paths_equal(left: str | Path, right: str | Path) -> bool:
     if not left or not right:
         return False
@@ -188,9 +209,32 @@ def _paths_equal(left: str | Path, right: str | Path) -> bool:
         return False
 
 
+_REALPATH_DIR_CACHE: dict[str, str] = {}
+
+
+def cached_realpath(path: str | Path) -> str:
+    """Resolve a path, reusing the parent directory's realpath."""
+    text = str(path)
+    parent = os.path.dirname(text)
+    name = os.path.basename(text)
+    if parent:
+        cached = _REALPATH_DIR_CACHE.get(parent)
+        if cached is None:
+            try:
+                cached = os.path.realpath(parent)
+            except OSError:
+                cached = parent
+            _REALPATH_DIR_CACHE[parent] = cached
+        return os.path.join(cached, name) if name else cached
+    try:
+        return os.path.realpath(text)
+    except OSError:
+        return text
+
+
 def _is_relative_to(path: Path, root: Path) -> bool:
     try:
-        Path(os.path.realpath(path)).relative_to(Path(os.path.realpath(root)))
+        Path(cached_realpath(path)).relative_to(Path(cached_realpath(root)))
         return True
     except (ValueError, OSError):
         try:
@@ -734,8 +778,10 @@ class _InstanceView:
         self.album_by_mb: dict[str, list[dict]] = {}
         self.album_by_name: dict[tuple[str, str], list[dict]] = {}
         self.artists: list[dict] = []
-        self.artist_by_name: dict[str, dict] = {}
+        self.artist_by_name: dict[str, dict | None] = {}
+        self.artist_by_id: dict[int, dict] = {}
         self.artist_paths: list[str] = []
+        self.resolved_roots: list[str] = []
         self.mb_queried: set[str] = set()
         self.album_id_misses: set[int] = set()
         self.artist_albums_queried: set[int] = set()
@@ -786,8 +832,16 @@ def slim_artist(artist: dict) -> dict:
     }
 
 
-def slim_album(album: dict) -> dict:
+def slim_album(album: dict, artists_by_id: dict[int, dict] | None = None) -> dict:
     artist = _album_artist(album)
+    if not artist and artists_by_id:
+        try:
+            artist_id = int(album.get("artistId") or 0)
+        except (TypeError, ValueError):
+            artist_id = 0
+        mapped = artists_by_id.get(artist_id) if artist_id else None
+        if mapped:
+            artist = str(mapped.get("artistName") or "")
     releases = []
     raw_releases = album.get("releases") if isinstance(album.get("releases"), list) else []
     for item in raw_releases:
@@ -1086,6 +1140,7 @@ class CleanupScanner:
     ) -> ScanResult:
         started = self._now()
         root = Path(self.cfg.complete_dir)
+        _REALPATH_DIR_CACHE.clear()
         result = ScanResult(started_at=started, root=root)
         result.delete_mode = "recycle" if recycle_bin_available(root) else "permanent"
         views: list[_InstanceView] = []
@@ -1219,6 +1274,11 @@ class CleanupScanner:
     ) -> str:
         if not root.is_dir():
             return "The complete folder is missing."
+        try:
+            resolved_scan = os.path.realpath(root)
+        except OSError:
+            resolved_scan = str(root)
+        self._resolved_scan_root = resolved_scan
         for index, view in enumerate(views, start=1):
             if should_cancel is not None and should_cancel():
                 raise CleanupCancelled()
@@ -1228,6 +1288,8 @@ class CleanupScanner:
                 view.client.ping()
             except Exception:
                 return "Lidarr unreachable"
+            if should_cancel is not None and should_cancel():
+                raise CleanupCancelled()
             try:
                 roots = view.client.root_folders()
             except Exception:
@@ -1238,9 +1300,23 @@ class CleanupScanner:
             del roots
             if not any(view.roots):
                 return "Could not read Lidarr root folders."
+            view.resolved_roots = []
             for folder in view.roots:
-                if folder and _overlap(root, Path(folder)):
+                if should_cancel is not None and should_cancel():
+                    raise CleanupCancelled()
+                if not folder:
+                    continue
+                if _lexical_overlap(root, folder) or _lexical_overlap(resolved_scan, folder):
                     return "The complete folder overlaps a Lidarr root folder."
+                try:
+                    resolved_root = os.path.realpath(folder)
+                except OSError:
+                    resolved_root = folder
+                view.resolved_roots.append(resolved_root)
+                if _lexical_overlap(resolved_scan, resolved_root) or _overlap(Path(resolved_scan), Path(resolved_root)):
+                    return "The complete folder overlaps a Lidarr root folder."
+            if should_cancel is not None and should_cancel():
+                raise CleanupCancelled()
             try:
                 artists = view.client.artists()
             except Exception:
@@ -1249,16 +1325,46 @@ class CleanupScanner:
             del artists
             view.artists = slimmed
             view.artist_by_name = {}
+            view.artist_by_id = {}
             view.artist_paths = []
             for artist in view.artists:
+                if should_cancel is not None and should_cancel():
+                    raise CleanupCancelled()
+                try:
+                    artist_id = int(artist.get("id"))
+                except (TypeError, ValueError):
+                    artist_id = 0
+                if artist_id:
+                    view.artist_by_id[artist_id] = artist
                 name = str(artist.get("artistName") or "").casefold()
-                if name and name not in view.artist_by_name:
-                    view.artist_by_name[name] = artist
+                if name:
+                    if name in view.artist_by_name:
+                        view.artist_by_name[name] = None
+                    else:
+                        view.artist_by_name[name] = artist
                 path = str(artist.get("path") or "")
-                if path:
-                    view.artist_paths.append(path)
-                    if _overlap(root, Path(path)):
+                if not path:
+                    continue
+                view.artist_paths.append(path)
+                if _lexical_overlap(path, root) or _lexical_overlap(path, resolved_scan):
+                    try:
+                        resolved_artist = os.path.realpath(path)
+                    except OSError:
+                        resolved_artist = path
+                    if _lexical_overlap(resolved_artist, resolved_scan) or _overlap(Path(resolved_scan), Path(resolved_artist)):
                         return "The complete folder overlaps a Lidarr root folder."
+                    continue
+                inside_known_root = any(
+                    _lexical_inside(path, known) for known in view.roots + view.resolved_roots
+                )
+                if inside_known_root:
+                    continue
+                try:
+                    resolved_artist = os.path.realpath(path)
+                except OSError:
+                    resolved_artist = path
+                if _lexical_overlap(resolved_artist, resolved_scan) or _overlap(Path(resolved_scan), Path(resolved_artist)):
+                    return "The complete folder overlaps a Lidarr root folder."
             view.albums = []
             view.album_by_id = {}
             view.album_by_mb = {}
@@ -1297,7 +1403,7 @@ class CleanupScanner:
             del payload
             for item in rows:
                 if isinstance(item, dict):
-                    slim = slim_album(item)
+                    slim = slim_album(item, view.artist_by_id)
                     if slim.get("id") not in view.album_by_id:
                         self._cache_album(view, slim)
             del rows
@@ -1312,7 +1418,7 @@ class CleanupScanner:
         if not isinstance(payload, dict) or not payload.get("id"):
             view.album_id_misses.add(album_id)
             return None
-        slim = slim_album(payload)
+        slim = slim_album(payload, view.artist_by_id)
         del payload
         return self._cache_album(view, slim)
 
@@ -1331,7 +1437,7 @@ class CleanupScanner:
             del payload
             for item in rows:
                 if isinstance(item, dict):
-                    slim = slim_album(item)
+                    slim = slim_album(item, view.artist_by_id)
                     if slim.get("id") not in view.album_by_id:
                         self._cache_album(view, slim)
             del rows
@@ -1446,7 +1552,7 @@ class CleanupScanner:
             if on_progress is not None and (now - last_progress) >= _PROGRESS_INTERVAL:
                 on_progress(
                     folders,
-                    max(folders, 1),
+                    0,
                     f"Scanning folders... ({folders} folders, {files_seen} files)",
                 )
                 last_progress = now
@@ -1454,7 +1560,7 @@ class CleanupScanner:
         if on_progress is not None:
             on_progress(
                 folders,
-                max(folders, 1),
+                0,
                 f"Scanning folders... ({folders} folders, {files_seen} files)",
             )
         found.sort(key=lambda item: str(item).casefold())

@@ -3871,8 +3871,18 @@ class DesktopApp(tk.Tk):
         self.cleanup_status.set("Cancelling the scan…")
 
     def _cleanup_progress(self, done: int, total: int, name: str) -> None:
+        if int(total) <= 0:
+            if str(self.cleanup_progress.cget("mode")) != "indeterminate":
+                self.cleanup_progress.configure(mode="indeterminate")
+                self.cleanup_progress.start(12)
+            self.cleanup_status.set(str(name))
+            return
+        try:
+            self.cleanup_progress.stop()
+        except tk.TclError:
+            pass
         ceiling = max(1, int(total))
-        self.cleanup_progress.configure(maximum=ceiling, value=min(int(done), ceiling))
+        self.cleanup_progress.configure(mode="determinate", maximum=ceiling, value=min(int(done), ceiling))
         if str(name).startswith("Scanning folders") or str(name).startswith("Reading Lidarr"):
             self.cleanup_status.set(str(name))
         else:
@@ -3881,6 +3891,11 @@ class DesktopApp(tk.Tk):
     def _cleanup_scan_finished(self, result) -> None:
         self._cleanup_busy = False
         self.cleanup_cancel_btn.state(["disabled"])
+        try:
+            self.cleanup_progress.stop()
+            self.cleanup_progress.configure(mode="determinate")
+        except tk.TclError:
+            pass
         self._cleanup_scan = result
         self._sync_cleanup_mode_ui(result)
         if result.cancelled:
