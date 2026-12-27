@@ -158,3 +158,13 @@ def test_i_file_v1_and_v2_path_and_timestamp(tmp_path):
     path, filetime = _read_i_record(v1)
     assert path == original
     assert abs(filetime_to_unix(filetime) - stamp) < 1
+
+
+def test_stale_i_entry_does_not_match_when_now_is_checked(tmp_path):
+    from recycle import _i_matches
+
+    original = r"C:\Media\Complete\Adele - 21\Rolling.flac"
+    stale = tmp_path / "$ISTALE.flac"
+    stale.write_bytes(_i_v2(original, _unix_to_filetime(1_700_000_000.0)))
+    assert _i_matches(stale, original.replace("/", "\\").casefold(), now=1_700_000_000.0)
+    assert not _i_matches(stale, original.replace("/", "\\").casefold(), now=1_700_000_000.0 + 3600)

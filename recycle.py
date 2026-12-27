@@ -1,7 +1,7 @@
 """Send leftover files to the Windows Recycle Bin.
 
-Cleanup never permanently deletes. A path that cannot be recycled stays
-where it is, and the caller is told the Recycle Bin is not available.
+On a local fixed drive, Cleanup uses the Recycle Bin and never falls back
+to a permanent delete. A path that cannot be recycled stays where it is.
 """
 
 from __future__ import annotations
@@ -284,6 +284,18 @@ def current_user_sid() -> str:
         kernel32.CloseHandle(token)
 
 
+def recycle_bin_available(root: Path) -> bool:
+    """True when this complete folder can send files to the Recycle Bin."""
+    try:
+        recycle_precheck(Path(root), None)
+        return True
+    except RecycleError:
+        return False
+    except Exception:
+        log.exception("Could not check Recycle Bin availability")
+        return False
+
+
 def recycle_precheck(root: Path, targets: list[Path] | None = None) -> None:
     """Refuse when the Recycle Bin cannot be used. Raises RecycleError."""
     root = Path(root)
@@ -501,7 +513,8 @@ def find_in_recycle_bin(original: Path, root: Path, *, sid: str | None = None, n
     sid = sid or current_user_sid()
     wanted = _norm_text(original).casefold()
     folder = _recycle_bin_dir(root, sid)
-    if _scan_i_folder(folder, wanted, now=None):
+    stamp = time.time() if now is None else now
+    if _scan_i_folder(folder, wanted, now=stamp):
         return True
     mount = Path(_volume_root_for(root))
     recycle_root = mount / "$Recycle.Bin"
@@ -509,7 +522,6 @@ def find_in_recycle_bin(original: Path, root: Path, *, sid: str | None = None, n
         others = list(recycle_root.iterdir())
     except OSError as exc:
         raise RecycleError(RECYCLE_UNVERIFIED) from exc
-    stamp = time.time() if now is None else now
     for other in others:
         if not other.is_dir():
             continue

@@ -582,6 +582,7 @@ def test_predelete_recheck_expiry_and_changed_file(tmp_path, monkeypatch):
     leftover = aged(write_flac(folder / "Rolling.flac", recording=REC_A))
     lib = library_copy(tmp_path)
     client = ready_client(tmp_path, leftover, files=[file_row(lib)])
+    monkeypatch.setattr("cleanup.recycle_bin_available", lambda _root: True)
     result = scan_with(worker, client)
     worker.control.stop()
     worker.step = Step(kind="idle")
@@ -766,6 +767,8 @@ def test_multidisc_sidecar_eligibility_and_pre_removal_recheck(tmp_path, monkeyp
     client.tracks_data[10] = [track_row(), track_row(track_id=2, recording=REC_B, has_file=False, file_id=0)]
     worker.control.stop()
     worker.step = Step(kind="idle")
+    monkeypatch.setattr("cleanup.recycle_bin_available", lambda _root: True)
+    result.delete_mode = "recycle"
     monkeypatch.setattr("cleanup.recycle_precheck", lambda *args, **kwargs: None)
     recycled = []
 
@@ -796,6 +799,7 @@ def test_recycle_error_does_not_prune_empty_folders(tmp_path, monkeypatch):
     folder.mkdir()
     leftover = aged(write_flac(folder / "Rolling.flac", recording=REC_A))
     client = ready_client(tmp_path, leftover)
+    monkeypatch.setattr("cleanup.recycle_bin_available", lambda _root: True)
     result = scan_with(worker, client)
     worker.control.stop()
     worker.step = Step(kind="idle")
@@ -813,3 +817,144 @@ def test_recycle_error_does_not_prune_empty_folders(tmp_path, monkeypatch):
     assert leftover.exists()
     assert folder.is_dir()
     worker.close()
+
+
+def _ready_removal(tmp_path, monkeypatch, *, recycle: bool):
+    worker = make_worker(tmp_path)
+    folder = worker.cfg.complete_dir / "Adele - 21"
+    folder.mkdir()
+    leftover = aged(write_flac(folder / "Rolling.flac", recording=REC_A))
+    client = ready_client(tmp_path, leftover)
+    monkeypatch.setattr("cleanup.recycle_bin_available", lambda _root, recycle=recycle: recycle)
+    result = scan_with(worker, client)
+    worker.control.stop()
+    worker.step = Step(kind="idle")
+    return worker, leftover, client, result, folder
+
+
+def test_recycle_failure_never_falls_back_to_unlink(tmp_path, monkeypatch):
+    worker, leftover, client, result, _folder = _ready_removal(tmp_path, monkeypatch, recycle=True)
+    monkeypatch.setattr("cleanup.recycle_precheck", lambda *args, **kwargs: None)
+    unlinked = []
+    monkeypatch.setattr("cleanup.os.unlink", lambda path: unlinked.append(path))
+
+    def boom(_path, _root):
+        from recycle import RecycleError, RECYCLE_UNVERIFIED
+
+        raise RecycleError(RECYCLE_UNVERIFIED)
+
+    outcome = remove_selected(
+        worker.cfg, worker, result, [leftover], clients={"Home": client}, recycler=boom, now=future_now
+    )
+    assert leftover.exists()
+    assert not unlinked
+    assert outcome.error
+    worker.close()
+
+
+def test_unavailable_recycle_bin_refuses_default_recycle_mode(tmp_path, monkeypatch):
+    worker, leftover, client, result, _folder = _ready_removal(tmp_path, monkeypatch, recycle=False)
+    assert result.delete_mode == "permanent"
+    outcome = remove_selected(worker.cfg, worker, result, [leftover], clients={"Home": client}, now=future_now)
+    assert leftover.exists()
+    assert "permanent" in outcome.error.casefold()
+    worker.close()
+
+
+def test_explicit_permanent_delete_unlinks_without_chmod(tmp_path, monkeypatch):
+    worker, leftover, client, result, folder = _ready_removal(tmp_path, monkeypatch, recycle=False)
+    chmod_calls = []
+    monkeypatch.setattr("cleanup.os.chmod", lambda *args, **kwargs: chmod_calls.append(args))
+    outcome = remove_selected(
+        worker.cfg,
+        worker,
+        result,
+        [leftover],
+        clients={"Home": client},
+        now=future_now,
+        delete_mode="permanent",
+    )
+    assert not leftover.exists()
+    assert outcome.recycled == [leftover]
+    assert outcome.delete_mode == "permanent"
+    assert not chmod_calls
+
+    folder.mkdir(exist_ok=True)
+    leftover2 = aged(write_flac(folder / "Rolling.flac", recording=REC_A))
+    result = scan_with(worker, client)
+    chmod_calls.clear()
+
+    def boom(path):
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr("cleanup.os.unlink", boom)
+    outcome = remove_selected(
+        worker.cfg,
+        worker,
+        result,
+        [leftover2],
+        clients={"Home": client},
+        now=future_now,
+        delete_mode="permanent",
+    )
+    assert leftover2.exists()
+    assert folder.is_dir()
+    assert outcome.error
+    assert not chmod_calls
+    worker.close()
+
+
+def test_scan_remove_availability_mismatch_requires_rescan(tmp_path, monkeypatch):
+    worker, leftover, client, result, _folder = _ready_removal(tmp_path, monkeypatch, recycle=True)
+    monkeypatch.setattr("cleanup.recycle_bin_available", lambda _root: False)
+    outcome = remove_selected(
+        worker.cfg, worker, result, [leftover], clients={"Home": client}, now=future_now, delete_mode="recycle"
+    )
+    assert leftover.exists()
+    assert "scan again" in outcome.error.casefold()
+    worker.close()
+
+
+def test_available_recycle_bin_refuses_permanent_mode(tmp_path, monkeypatch):
+    worker, leftover, client, result, _folder = _ready_removal(tmp_path, monkeypatch, recycle=True)
+    outcome = remove_selected(
+        worker.cfg,
+        worker,
+        result,
+        [leftover],
+        clients={"Home": client},
+        now=future_now,
+        delete_mode="permanent",
+    )
+    assert leftover.exists()
+    assert "permanent" in outcome.error.casefold()
+    worker.close()
+
+
+def test_library_inside_other_instance_scan_path_is_kept(tmp_path):
+    worker = make_worker(tmp_path)
+    folder = worker.cfg.complete_dir / "Adele - 21"
+    folder.mkdir()
+    leftover = aged(write_flac(folder / "Rolling.flac", recording=REC_A))
+    cabin = r"Z:\Cabin Imports"
+    worker.cfg = replace(
+        worker.cfg,
+        lidarr_instances=[
+            {"name": "Home", "url": "http://home", "api_key": "a", "scan_path": str(worker.cfg.complete_dir)},
+            {"name": "Cabin", "url": "http://cabin", "api_key": "b", "scan_path": cabin},
+        ],
+    )
+    library = Path(cabin.replace("\\", "/"))  # unused; path compared as text
+    lib_path = cabin + "\\Adele - 21\\Rolling.flac"
+    client = ready_client(tmp_path, leftover, files=[file_row(Path(lib_path))])
+    # file_row uses Path which may rewrite; set the Lidarr path explicitly
+    client.files_data[10][0]["path"] = lib_path
+    scanner = CleanupScanner(worker.cfg, worker, clients={"Home": client, "Cabin": client}, now=future_now)
+    result = scanner.scan()
+    item = next(row for row in result.items if row.path == leftover)
+    assert item.candidate is False
+    from cleanup import library_inside_scan_root
+
+    assert library_inside_scan_root(lib_path, worker.cfg)
+    worker.close()
+    del library

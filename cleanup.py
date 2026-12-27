@@ -2,7 +2,9 @@
 
 A file is a candidate only when every check agrees. Anything unsure is kept.
 Removal is a separate step: the worker must be stopped or paused, Lidarr
-evidence is read again, and files go to the Recycle Bin.
+evidence is read again, and files go to the Recycle Bin when it is
+available. Mapped drives without a Recycle Bin need an explicit permanent
+delete.
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ from recycle import (
     RECYCLE_UNAVAILABLE,
     RecycleError,
     contained_in_root,
+    recycle_bin_available,
     recycle_file,
     recycle_precheck,
 )
@@ -112,6 +115,7 @@ class ScanResult:
     error: str = ""
     cancelled: bool = False
     reclaimable: int = 0
+    delete_mode: str = "recycle"
 
     def expired(self, now: float | None = None) -> bool:
         stamp = time.time() if now is None else now
@@ -124,6 +128,7 @@ class RemovalResult:
     skipped: list[tuple[Path, str]] = field(default_factory=list)
     error: str = ""
     stopped: bool = False
+    delete_mode: str = "recycle"
 
 
 def format_size(num: int) -> str:
@@ -592,23 +597,25 @@ def library_inside_scan_root(library_path: str, cfg) -> bool:
         return False
     root = Path(cfg.complete_dir)
     forms = [text]
-    scan = str(getattr(cfg, "lidarr_scan_path", "") or "")
+    scan_roots = [str(getattr(cfg, "lidarr_scan_path", "") or "")]
+    for instance in getattr(cfg, "lidarr_instances", None) or []:
+        if isinstance(instance, dict):
+            scan_roots.append(str(instance.get("scan_path") or ""))
     remote = str(getattr(cfg, "bridge_remote_path", "") or "")
-    for mapped_root in (scan, remote):
+    mapped_roots = [item for item in scan_roots if item] + ([remote] if remote else [])
+    for mapped_root in mapped_roots:
         local = reverse_map(text, root, mapped_root)
         if local is not None:
             forms.append(str(local))
     root_fold = _fold_path(root)
-    scan_fold = _fold_path(scan) if scan else ""
-    remote_fold = _fold_path(remote) if remote else ""
+    mapped_folds = [_fold_path(item) for item in mapped_roots]
     for form in forms:
         folded = _fold_path(form)
         if folded == root_fold or (root_fold and folded.startswith(root_fold + "\\")):
             return True
-        if scan_fold and (folded == scan_fold or folded.startswith(scan_fold + "\\")):
-            return True
-        if remote_fold and (folded == remote_fold or folded.startswith(remote_fold + "\\")):
-            return True
+        for mapped_fold in mapped_folds:
+            if mapped_fold and (folded == mapped_fold or folded.startswith(mapped_fold + "\\")):
+                return True
         try:
             if _is_relative_to(Path(form), root) or _paths_equal(form, root):
                 return True
@@ -876,6 +883,7 @@ class CleanupScanner:
         started = self._now()
         root = Path(self.cfg.complete_dir)
         result = ScanResult(started_at=started, root=root)
+        result.delete_mode = "recycle" if recycle_bin_available(root) else "permanent"
         views: list[_InstanceView] = []
         try:
             views = self._open_instances()
@@ -1426,6 +1434,21 @@ def _stat_changed(path: Path, previous: FileStat | None) -> bool:
     return current.size != previous.size or current.mtime != previous.mtime or current.ctime != previous.ctime
 
 
+def current_delete_mode(root: Path) -> str:
+    return "recycle" if recycle_bin_available(root) else "permanent"
+
+
+def permanent_unlink(path: Path, root: Path) -> None:
+    """Delete one leftover. Does not chmod a read-only file to force removal."""
+    path = Path(path)
+    root = Path(root)
+    if path.is_symlink() or not contained_in_root(root, path):
+        raise OSError("Outside the complete folder")
+    if not path.is_file():
+        raise OSError("Not a regular file")
+    os.unlink(path)
+
+
 def remove_selected(
     cfg,
     worker,
@@ -1435,9 +1458,15 @@ def remove_selected(
     clients: dict[str, Any] | None = None,
     recycler: Callable[[Path, Path], None] | None = None,
     now: Callable[[], float] | None = None,
+    delete_mode: str = "recycle",
 ) -> RemovalResult:
     clock = now or time.time
     result = RemovalResult()
+    mode = (delete_mode or "recycle").strip().casefold() or "recycle"
+    result.delete_mode = mode
+    if mode not in {"recycle", "permanent"}:
+        result.error = "Unknown delete mode."
+        return result
     if scan.expired(clock()):
         result.error = "Scan results expired. Scan again before removing files."
         return result
@@ -1446,17 +1475,31 @@ def remove_selected(
         result.error = lock
         return result
     root = Path(cfg.complete_dir)
+    available = current_delete_mode(root)
+    scanned = (getattr(scan, "delete_mode", "") or "recycle").strip().casefold() or "recycle"
+    if scanned != available:
+        result.error = "Recycle Bin availability changed. Scan again before removing files."
+        return result
+    if available == "recycle" and mode == "permanent":
+        result.error = "Recycle Bin is available. Permanent delete is refused."
+        return result
+    if available == "permanent" and mode != "permanent":
+        result.error = "Recycle Bin is not available. Confirm permanent delete."
+        return result
     wanted = {Path(path) for path in selected}
     items = [item for item in scan.items if item.path in wanted and item.candidate]
     if not items:
         result.error = "No selected files can be removed."
         return result
-    try:
-        recycle_precheck(root, [item.path for item in items])
-    except RecycleError:
-        result.error = RECYCLE_UNAVAILABLE
-        return result
-    send = recycler or recycle_file
+    if mode == "recycle":
+        try:
+            recycle_precheck(root, [item.path for item in items])
+        except RecycleError:
+            result.error = RECYCLE_UNAVAILABLE
+            return result
+        send = recycler or recycle_file
+    else:
+        send = recycler or permanent_unlink
     scanner = CleanupScanner(cfg, worker, clients=clients, now=clock)
     views: list[_InstanceView] = []
     cache_started = clock()
@@ -1489,6 +1532,10 @@ def remove_selected(
             lock = removal_lock_reason(worker, cfg)
             if lock:
                 result.error = lock
+                result.stopped = True
+                break
+            if current_delete_mode(root) != available:
+                result.error = "Recycle Bin availability changed. Scan again before removing files."
                 result.stopped = True
                 break
             if not item.path.exists():
@@ -1563,17 +1610,33 @@ def remove_selected(
                     break
                 if changed:
                     continue
+            if item.path.is_symlink() or not contained_in_root(root, item.path):
+                result.skipped.append((item.path, "Outside the complete folder"))
+                continue
+            if _stat_changed(item.path, item.stat):
+                result.skipped.append((item.path, "File changed since the scan"))
+                continue
             try:
                 send(item.path, root)
             except RecycleError as exc:
                 result.error = str(exc) or RECYCLE_UNAVAILABLE
                 result.stopped = True
                 break
-            except Exception:
-                log.exception("Could not recycle %s", item.path)
-                result.error = RECYCLE_UNAVAILABLE
+            except OSError as exc:
+                log.exception("Could not remove %s", item.path)
+                result.skipped.append((item.path, str(exc) or "Could not delete"))
+                result.error = str(exc) or "Could not delete"
                 result.stopped = True
                 break
+            except Exception:
+                log.exception("Could not remove %s", item.path)
+                result.error = RECYCLE_UNAVAILABLE if mode == "recycle" else "Could not delete"
+                result.stopped = True
+                break
+            if mode == "permanent":
+                log.info("Permanently deleted %s", item.path)
+            else:
+                log.info("Moved %s to the Recycle Bin", item.path)
             result.recycled.append(item.path)
         if not result.stopped and not result.error:
             prune_empty_folders(root)

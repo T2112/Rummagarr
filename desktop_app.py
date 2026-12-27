@@ -3791,6 +3791,9 @@ class DesktopApp(tk.Tk):
         ttk.Label(bar, textvariable=self.cleanup_status, style="Muted.TLabel").pack(side="left", padx=(12, 0))
         self.cleanup_progress = ttk.Progressbar(parent, mode="determinate")
         self.cleanup_progress.pack(fill="x", pady=(0, self.px(8)))
+        self.cleanup_banner = tk.StringVar(value="")
+        self.cleanup_banner_label = ttk.Label(parent, textvariable=self.cleanup_banner, style="Muted.TLabel", wraplength=self.px(900))
+        self.cleanup_banner_label.pack(anchor="w", pady=(0, self.px(8)))
         holder = ttk.Frame(parent, style="Main.TFrame")
         holder.pack(fill="both", expand=True)
         self.cleanup_canvas = tk.Canvas(holder, highlightthickness=0, bd=0)
@@ -3854,6 +3857,7 @@ class DesktopApp(tk.Tk):
         self._cleanup_busy = False
         self.cleanup_cancel_btn.state(["disabled"])
         self._cleanup_scan = result
+        self._sync_cleanup_mode_ui(result)
         if result.cancelled:
             self.cleanup_status.set("Scan cancelled.")
             return
@@ -3865,6 +3869,17 @@ class DesktopApp(tk.Tk):
         self.cleanup_status.set(
             f"{count} candidate file(s), {format_size(result.reclaimable)} reclaimable. Results expire after 30 minutes."
         )
+
+    def _sync_cleanup_mode_ui(self, result) -> None:
+        permanent = getattr(result, "delete_mode", "recycle") == "permanent"
+        if permanent:
+            self.cleanup_banner.set(
+                "Recycle Bin is unavailable on this drive. Deletions are permanent and cannot be undone."
+            )
+            self.cleanup_delete_btn.configure(text="Permanently Delete Selected")
+        else:
+            self.cleanup_banner.set("")
+            self.cleanup_delete_btn.configure(text="Delete Selected")
 
     def _clear_cleanup_list(self) -> None:
         for child in self.cleanup_list.winfo_children():
@@ -3920,18 +3935,26 @@ class DesktopApp(tk.Tk):
             self.cleanup_status.set("Scan results expired. Scan again before removing files.")
             return
         chosen = []
+        chosen_size = 0
         for item in scan.items:
             var = self._cleanup_vars.get(str(item.path))
             if var is not None and var.get() and item.candidate:
                 chosen.append(item.path)
+                chosen_size += int(item.size or 0)
         if not chosen:
             self.cleanup_status.set("Select at least one file.")
             return
-        if not messagebox.askyesno(
-            "Delete Selected",
-            f"Send {len(chosen)} file(s) to the Recycle Bin? You can restore them from the Recycle Bin.",
-            parent=self,
-        ):
+        delete_mode = getattr(scan, "delete_mode", "recycle") or "recycle"
+        if delete_mode == "permanent":
+            title = "Permanently Delete Selected"
+            prompt = (
+                f"Permanently delete {len(chosen)} file(s) ({format_size(chosen_size)})? "
+                "This cannot be undone."
+            )
+        else:
+            title = "Delete Selected"
+            prompt = f"Send {len(chosen)} file(s) to the Recycle Bin? You can restore them from the Recycle Bin."
+        if not messagebox.askyesno(title, prompt, parent=self):
             return
         self.cleanup_status.set("Removing selected files…")
 
@@ -3940,7 +3963,7 @@ class DesktopApp(tk.Tk):
         worker = self.worker
 
         def work() -> None:
-            outcome = remove_selected(cfg, worker, scan, chosen)
+            outcome = remove_selected(cfg, worker, scan, chosen, delete_mode=delete_mode)
             if alive.is_set():
                 self._post(lambda: self._cleanup_remove_finished(outcome))
 
@@ -3951,7 +3974,10 @@ class DesktopApp(tk.Tk):
             self.cleanup_status.set(outcome.error)
             self.notice_var.set(outcome.error)
         else:
-            text = f"Moved {len(outcome.recycled)} file(s) to the Recycle Bin."
+            if getattr(outcome, "delete_mode", "recycle") == "permanent":
+                text = f"Permanently deleted {len(outcome.recycled)} file(s)."
+            else:
+                text = f"Moved {len(outcome.recycled)} file(s) to the Recycle Bin."
             if outcome.skipped:
                 text += f" Skipped {len(outcome.skipped)}."
             self.cleanup_status.set(text)
