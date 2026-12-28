@@ -3401,6 +3401,7 @@ class DesktopApp(tk.Tk):
         self._theme_menus.append(menu)
 
     def report_callback_exception(self, exc, val, tb) -> None:
+        log.error("Unhandled UI error", exc_info=(exc, val, tb))
         try:
             if bool(getattr(self.worker.cfg, "crash_bundle", False)):
                 import traceback
@@ -3823,23 +3824,40 @@ class DesktopApp(tk.Tk):
         self.cleanup_tree.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
         self.cleanup_tree.bind("<Button-1>", self._cleanup_tree_click)
+        self.cleanup_delete_btn.bind("<Button-1>", self._cleanup_delete_clicked, add="+")
         self.cleanup_list = self.cleanup_tree
         self._cleanup_scan = None
         self._cleanup_checked: set[str] = set()
         self._cleanup_rows: dict[str, object] = {}
+        self._cleanup_folder_rows: dict[str, list[str]] = {}
         self._cleanup_cancel = threading.Event()
         self._cleanup_busy = False
+        self._cleanup_removing = False
+        self._cleanup_scan_id = 0
+        self._cleanup_opened = False
         self._cleanup_progress_at = 0.0
         self.cleanup_cancel_btn.state(["disabled"])
 
     def _cleanup_page_shown(self) -> None:
-        if self._cleanup_scan is None and not self._cleanup_busy:
-            self.start_cleanup_scan()
-
-    def start_cleanup_scan(self) -> None:
-        if self._cleanup_busy:
+        # Auto-scan only the first time Cleanup opens with no results yet.
+        # Re-showing the page, status refresh, or focus must not wipe a finished scan.
+        if self._cleanup_opened or self._cleanup_busy or self._cleanup_removing:
             return
+        if self._cleanup_scan is not None or self._cleanup_rows:
+            self._cleanup_opened = True
+            return
+        self._cleanup_opened = True
+        log.info("Cleanup page opened with no results; starting the first scan")
+        self.start_cleanup_scan(reason="first open")
+
+    def start_cleanup_scan(self, reason: str = "scan button") -> None:
+        if self._cleanup_busy or self._cleanup_removing:
+            log.info("Cleanup scan ignored (%s): busy=%s removing=%s", reason, self._cleanup_busy, self._cleanup_removing)
+            return
+        log.info("Cleanup scan starting (%s)", reason)
         self._cleanup_busy = True
+        self._cleanup_scan_id += 1
+        scan_id = self._cleanup_scan_id
         self._cleanup_cancel = threading.Event()
         self.cleanup_cancel_btn.state(["!disabled"])
         self.cleanup_status.set("Scanning the complete folder…")
@@ -3855,18 +3873,18 @@ class DesktopApp(tk.Tk):
             scanner = CleanupScanner(cfg, worker)
 
             def progress(done: int, total: int, name: str) -> None:
-                if not alive.is_set():
+                if not alive.is_set() or scan_id != self._cleanup_scan_id:
                     return
                 now = time.monotonic()
                 if done < total and (now - self._cleanup_progress_at) < 0.25:
                     return
                 self._cleanup_progress_at = now
-                self._post(lambda: self._cleanup_progress(done, total, name))
+                self._post(lambda: self._cleanup_progress(done, total, name, scan_id))
 
             result = scanner.scan(on_progress=progress, should_cancel=cancel.is_set)
             if not alive.is_set():
                 return
-            self._post(lambda: self._cleanup_scan_finished(result))
+            self._post(lambda: self._cleanup_scan_finished(result, scan_id))
 
         threading.Thread(target=work, name="cleanup-scan", daemon=True).start()
 
@@ -3874,7 +3892,11 @@ class DesktopApp(tk.Tk):
         self._cleanup_cancel.set()
         self.cleanup_status.set("Cancelling the scan…")
 
-    def _cleanup_progress(self, done: int, total: int, name: str) -> None:
+    def _cleanup_progress(self, done: int, total: int, name: str, scan_id: int | None = None) -> None:
+        if scan_id is not None and scan_id != self._cleanup_scan_id:
+            return
+        if not self._cleanup_busy:
+            return
         if int(total) <= 0:
             if str(self.cleanup_progress.cget("mode")) != "indeterminate":
                 self.cleanup_progress.configure(mode="indeterminate")
@@ -3892,8 +3914,12 @@ class DesktopApp(tk.Tk):
         else:
             self.cleanup_status.set(f"Scanning {done}/{total}: {name}")
 
-    def _cleanup_scan_finished(self, result) -> None:
+    def _cleanup_scan_finished(self, result, scan_id: int | None = None) -> None:
+        if scan_id is not None and scan_id != self._cleanup_scan_id:
+            log.info("Cleanup scan result ignored: stale scan id %s", scan_id)
+            return
         self._cleanup_busy = False
+        self._cleanup_opened = True
         self.cleanup_cancel_btn.state(["disabled"])
         try:
             self.cleanup_progress.stop()
@@ -3928,6 +3954,7 @@ class DesktopApp(tk.Tk):
             tree.delete(*tree.get_children())
         self._cleanup_checked = set()
         self._cleanup_rows = {}
+        self._cleanup_folder_rows = {}
         button = getattr(self, "cleanup_delete_btn", None)
         if button is not None:
             button.state(["disabled"])
@@ -3951,7 +3978,8 @@ class DesktopApp(tk.Tk):
                 kept_total += len(kept)
                 if not candidates:
                     continue
-                folder_id = tree.insert(group_id, "end", text=folder, open=False, values=("", "", "", "", "", "", ""))
+                folder_id = tree.insert(group_id, "end", text=folder, open=False, values=("☐", "", "", "", "", "", ""))
+                folder_iids: list[str] = []
                 for item in candidates:
                     path_key = str(item.path)
                     checked = bool(item.checked and item.candidate)
@@ -3972,6 +4000,9 @@ class DesktopApp(tk.Tk):
                         ),
                     )
                     self._cleanup_rows[iid] = item
+                    folder_iids.append(iid)
+                self._cleanup_folder_rows[folder_id] = folder_iids
+                self._sync_cleanup_folder_mark(folder_id)
             if kept_total:
                 tree.insert(
                     group_id,
@@ -3986,6 +4017,18 @@ class DesktopApp(tk.Tk):
     def _cleanup_tree_click(self, event) -> None:
         tree = self.cleanup_tree
         iid = tree.identify_row(event.y)
+        if not iid:
+            return
+        try:
+            element = str(tree.identify("element", event.x, event.y) or "")
+        except tk.TclError:
+            element = ""
+        if "indicator" in element.casefold():
+            return
+        folder_iids = self._cleanup_folder_rows.get(iid)
+        if folder_iids is not None:
+            self._toggle_cleanup_folder(iid, folder_iids)
+            return
         item = self._cleanup_rows.get(iid)
         if item is None or not getattr(item, "candidate", False):
             return
@@ -3996,12 +4039,51 @@ class DesktopApp(tk.Tk):
         else:
             self._cleanup_checked.add(path_key)
             mark = "☑"
+        self._set_cleanup_row_mark(iid, mark)
+        parent = tree.parent(iid)
+        if parent:
+            self._sync_cleanup_folder_mark(parent)
+        self._sync_cleanup_delete_btn()
+        self._update_cleanup_selection_status()
+
+    def _toggle_cleanup_folder(self, folder_id: str, file_iids: list[str]) -> None:
+        candidates = [iid for iid in file_iids if getattr(self._cleanup_rows.get(iid), "candidate", False)]
+        if not candidates:
+            return
+        checked_now = all(str(self._cleanup_rows[iid].path) in self._cleanup_checked for iid in candidates)
+        want_checked = not checked_now
+        for iid in candidates:
+            item = self._cleanup_rows[iid]
+            path_key = str(item.path)
+            if want_checked:
+                self._cleanup_checked.add(path_key)
+                self._set_cleanup_row_mark(iid, "☑")
+            else:
+                self._cleanup_checked.discard(path_key)
+                self._set_cleanup_row_mark(iid, "☐")
+        self._sync_cleanup_folder_mark(folder_id)
+        self._sync_cleanup_delete_btn()
+        self._update_cleanup_selection_status()
+
+    def _set_cleanup_row_mark(self, iid: str, mark: str) -> None:
+        tree = self.cleanup_tree
         values = list(tree.item(iid, "values"))
         if values:
             values[0] = mark
             tree.item(iid, values=values)
-        self._sync_cleanup_delete_btn()
-        self._update_cleanup_selection_status()
+
+    def _sync_cleanup_folder_mark(self, folder_id: str) -> None:
+        file_iids = self._cleanup_folder_rows.get(folder_id) or []
+        candidates = [iid for iid in file_iids if getattr(self._cleanup_rows.get(iid), "candidate", False)]
+        if not candidates:
+            mark = "☐"
+        elif all(str(self._cleanup_rows[iid].path) in self._cleanup_checked for iid in candidates):
+            mark = "☑"
+        elif any(str(self._cleanup_rows[iid].path) in self._cleanup_checked for iid in candidates):
+            mark = "☒"
+        else:
+            mark = "☐"
+        self._set_cleanup_row_mark(folder_id, mark)
 
     def select_all_cleanup(self) -> None:
         self._set_cleanup_candidate_checks(True)
@@ -4022,10 +4104,9 @@ class DesktopApp(tk.Tk):
                 self._cleanup_checked.add(path_key)
             else:
                 self._cleanup_checked.discard(path_key)
-            values = list(tree.item(iid, "values"))
-            if values:
-                values[0] = mark
-                tree.item(iid, values=values)
+            self._set_cleanup_row_mark(iid, mark)
+        for folder_id in self._cleanup_folder_rows:
+            self._sync_cleanup_folder_mark(folder_id)
         self._sync_cleanup_delete_btn()
         self._update_cleanup_selection_status()
 
@@ -4058,36 +4139,102 @@ class DesktopApp(tk.Tk):
         button = getattr(self, "cleanup_delete_btn", None)
         if button is None:
             return
-        button.state(["!disabled"] if self._cleanup_checked else ["disabled"])
+        selected, _size = self._cleanup_selected_stats()
+        enabled = selected > 0 and not self._cleanup_busy and not getattr(self, "_cleanup_removing", False)
+        button.state(["!disabled"] if enabled else ["disabled"])
+
+    def _cleanup_delete_clicked(self, _event) -> None:
+        button = getattr(self, "cleanup_delete_btn", None)
+        if button is None or "disabled" not in button.state():
+            return
+        selected, _size = self._cleanup_selected_stats()
+        log.warning(
+            "Cleanup delete clicked while the button was disabled: selected=%s checked=%s busy=%s removing=%s",
+            selected,
+            len(getattr(self, "_cleanup_checked", ())),
+            getattr(self, "_cleanup_busy", False),
+            getattr(self, "_cleanup_removing", False),
+        )
+        if selected <= 0 or self._cleanup_busy or self._cleanup_removing:
+            if selected <= 0:
+                self.cleanup_status.set("Select at least one file.")
+            return
+        self._sync_cleanup_delete_btn()
+        self.delete_cleanup_selected()
 
     def delete_cleanup_selected(self) -> None:
+        try:
+            self._delete_cleanup_selected()
+        except Exception:
+            log.exception("Cleanup delete failed")
+            self.cleanup_status.set("Could not start the delete. See the log.")
+
+    def _cleanup_folder_label(self, item) -> str:
+        folder = getattr(item, "folder", "")
+        name = getattr(folder, "name", None)
+        if name:
+            return str(name)
+        text = str(folder or "").replace("/", "\\").rstrip("\\")
+        return text.rsplit("\\", 1)[-1] if text else ""
+
+    def _delete_cleanup_selected(self) -> None:
+        selected, _size = self._cleanup_selected_stats()
+        button = getattr(self, "cleanup_delete_btn", None)
+        disabled = button is not None and "disabled" in button.state()
+        log.info(
+            "Cleanup delete clicked: selected=%s checked=%s busy=%s removing=%s button_disabled=%s",
+            selected,
+            len(self._cleanup_checked),
+            self._cleanup_busy,
+            self._cleanup_removing,
+            disabled,
+        )
+        if self._cleanup_busy or self._cleanup_removing:
+            reason = "A Cleanup scan is still running." if self._cleanup_busy else "A Cleanup delete is already running."
+            log.warning("Cleanup delete refused: %s", reason)
+            self.cleanup_status.set(reason)
+            return
         scan = self._cleanup_scan
         if scan is None:
+            log.warning("Cleanup delete refused: no scan results")
             self.cleanup_status.set("Scan first.")
             return
         if scan.expired():
+            log.warning("Cleanup delete refused: scan results expired")
             self.cleanup_status.set("Scan results expired. Scan again before removing files.")
             return
         chosen = []
         chosen_size = 0
         chosen_folders: list[str] = []
         seen_folders: set[str] = set()
+        checked = set(self._cleanup_checked)
         for item in scan.items:
-            if str(item.path) in self._cleanup_checked and item.candidate:
+            if str(item.path) in checked and item.candidate:
                 chosen.append(item.path)
                 chosen_size += int(item.size or 0)
-                folder_name = item.folder.name
-                if folder_name not in seen_folders:
+                folder_name = self._cleanup_folder_label(item)
+                if folder_name and folder_name not in seen_folders:
                     seen_folders.add(folder_name)
                     chosen_folders.append(folder_name)
         if not chosen:
+            # The tree selection is the source of truth if scan.items drifted.
+            for item in self._cleanup_rows.values():
+                if str(getattr(item, "path", "")) in checked and getattr(item, "candidate", False):
+                    chosen.append(item.path)
+                    chosen_size += int(getattr(item, "size", 0) or 0)
+                    folder_name = self._cleanup_folder_label(item)
+                    if folder_name and folder_name not in seen_folders:
+                        seen_folders.add(folder_name)
+                        chosen_folders.append(folder_name)
+        if not chosen:
+            log.warning("Cleanup delete refused: no selected candidate files")
             self.cleanup_status.set("Select at least one file.")
             return
         delete_mode = getattr(scan, "delete_mode", "recycle") or "recycle"
         if delete_mode == "permanent":
             title = "Permanently Delete Selected"
             shown = chosen_folders[:8]
-            preview = ", ".join(shown)
+            preview = ", ".join(shown) if shown else "the selected folder"
             extra = len(chosen_folders) - len(shown)
             if extra > 0:
                 preview += f", and {extra} more folders"
@@ -4098,23 +4245,41 @@ class DesktopApp(tk.Tk):
         else:
             title = "Delete Selected"
             prompt = f"Send {len(chosen)} file(s) to the Recycle Bin? You can restore them from the Recycle Bin."
-        if not messagebox.askyesno(title, prompt, parent=self):
+        try:
+            self.lift()
+            self.focus_force()
+        except tk.TclError:
+            pass
+        log.info("Cleanup delete confirmation opening: %s", prompt)
+        confirmed = bool(messagebox.askyesno(title, prompt, parent=self))
+        log.info("Cleanup delete confirmation result: %s", confirmed)
+        if not confirmed:
+            self.cleanup_status.set("Delete cancelled.")
             return
+        self._cleanup_removing = True
+        self._sync_cleanup_delete_btn()
         self.cleanup_status.set("Removing selected files…")
+        log.info("Cleanup delete starting for %s file(s) in mode %s", len(chosen), delete_mode)
 
         alive = self._ui_alive
         cfg = self.worker.cfg
         worker = self.worker
 
         def work() -> None:
-            outcome = remove_selected(cfg, worker, scan, chosen, delete_mode=delete_mode)
+            try:
+                outcome = remove_selected(cfg, worker, scan, chosen, delete_mode=delete_mode)
+            except Exception as exc:
+                log.exception("Cleanup delete worker failed")
+                outcome = type("RemovalOutcome", (), {"error": str(exc) or "Cleanup delete failed", "recycled": [], "skipped": [], "delete_mode": delete_mode})()
             if alive.is_set():
                 self._post(lambda: self._cleanup_remove_finished(outcome))
 
         threading.Thread(target=work, name="cleanup-remove", daemon=True).start()
 
     def _cleanup_remove_finished(self, outcome) -> None:
+        self._cleanup_removing = False
         if outcome.error:
+            log.warning("Cleanup delete finished with error: %s", outcome.error)
             self.cleanup_status.set(outcome.error)
             self.notice_var.set(outcome.error)
         else:
@@ -4124,9 +4289,20 @@ class DesktopApp(tk.Tk):
                 text = f"Moved {len(outcome.recycled)} file(s) to the Recycle Bin."
             if outcome.skipped:
                 text += f" Skipped {len(outcome.skipped)}."
+            log.info("Cleanup delete finished: %s", text)
             self.cleanup_status.set(text)
             self.notice_var.set(text)
-        self.start_cleanup_scan()
+        removed = {str(path) for path in getattr(outcome, "recycled", []) or []}
+        scan = self._cleanup_scan
+        if scan is not None and removed:
+            scan.items = [item for item in scan.items if str(item.path) not in removed]
+            scan.reclaimable = sum(int(item.size or 0) for item in scan.items if item.candidate)
+            self._paint_cleanup(scan)
+            if outcome.error:
+                self.cleanup_status.set(outcome.error)
+            else:
+                self.cleanup_status.set(text)
+        self._sync_cleanup_delete_btn()
 
     def _build_status(self, parent: ttk.Frame) -> None:
         self._page_header(parent, "Status", "Soulseek worker for Lidarr wanted music")
