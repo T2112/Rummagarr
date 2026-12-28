@@ -673,11 +673,87 @@ def test_predelete_recheck_expiry_and_changed_file(tmp_path, monkeypatch):
     assert any("changed" in reason.casefold() for _path, reason in outcome.skipped)
 
     result.started_at = time.time() - 31 * 60
+    result.finished_at = time.time() - 31 * 60
     outcome = remove_selected(
         worker.cfg, worker, result, [leftover], clients={"Home": client}, recycler=fake_recycle, now=time.time
     )
     assert "expired" in outcome.error.casefold()
     worker.close()
+
+
+def test_scan_records_finished_at(tmp_path, monkeypatch):
+    worker, leftover, client, result, _folder = _ready_removal(tmp_path, monkeypatch, recycle=True)
+    assert leftover.exists()
+    assert result.finished_at is not None
+    assert result.finished_at >= result.started_at
+    assert not result.expired(result.finished_at)
+    worker.close()
+
+
+def test_long_scan_is_not_expired_when_finished_recently(tmp_path, monkeypatch):
+    worker, leftover, client, result, _folder = _ready_removal(tmp_path, monkeypatch, recycle=True)
+    monkeypatch.setattr("cleanup.recycle_precheck", lambda *args, **kwargs: None)
+    recycled = []
+
+    def fake_recycle(path, root):
+        recycled.append(path)
+        path.unlink()
+
+    now = future_now()
+    result.started_at = now - 45 * 60
+    result.finished_at = now - 60
+    assert not result.expired(now)
+    outcome = remove_selected(
+        worker.cfg,
+        worker,
+        result,
+        [leftover],
+        clients={"Home": client},
+        recycler=fake_recycle,
+        now=future_now,
+    )
+    assert not leftover.exists()
+    assert recycled == [leftover]
+    assert outcome.error == ""
+    worker.close()
+
+
+def test_scan_expires_thirty_minutes_after_finished_at(tmp_path, monkeypatch):
+    worker, leftover, client, result, _folder = _ready_removal(tmp_path, monkeypatch, recycle=True)
+    monkeypatch.setattr("cleanup.recycle_precheck", lambda *args, **kwargs: None)
+    recycled = []
+
+    def fake_recycle(path, root):
+        recycled.append(path)
+        path.unlink()
+
+    now = future_now()
+    result.started_at = now - 45 * 60
+    result.finished_at = now - 31 * 60
+    assert result.expired(now)
+    outcome = remove_selected(
+        worker.cfg,
+        worker,
+        result,
+        [leftover],
+        clients={"Home": client},
+        recycler=fake_recycle,
+        now=future_now,
+    )
+    assert leftover.exists()
+    assert not recycled
+    assert "expired" in outcome.error.casefold()
+    worker.close()
+
+
+def test_expiry_falls_back_to_started_at_when_finished_at_missing():
+    from cleanup import ScanResult
+
+    now = time.time()
+    fresh = ScanResult(started_at=now - 60, root=Path("."), finished_at=None)
+    stale = ScanResult(started_at=now - 31 * 60, root=Path("."), finished_at=None)
+    assert not fresh.expired(now)
+    assert stale.expired(now)
 
 
 def test_prune_empty_folders_stays_inside_complete_dir(tmp_path):

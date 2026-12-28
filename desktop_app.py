@@ -3787,6 +3787,10 @@ class DesktopApp(tk.Tk):
         self.cleanup_delete_btn = ttk.Button(bar, text="Delete Selected", command=self.delete_cleanup_selected)
         self.cleanup_delete_btn.pack(side="left", padx=(8, 0))
         self.cleanup_delete_btn.state(["disabled"])
+        self.cleanup_select_all_btn = ttk.Button(bar, text="Select All", command=self.select_all_cleanup)
+        self.cleanup_select_all_btn.pack(side="left", padx=(8, 0))
+        self.cleanup_clear_btn = ttk.Button(bar, text="Clear Selection", command=self.clear_cleanup_selection)
+        self.cleanup_clear_btn.pack(side="left", padx=(8, 0))
         self.cleanup_status = tk.StringVar(value="Scan the complete folder to preview leftovers.")
         ttk.Label(bar, textvariable=self.cleanup_status, style="Muted.TLabel").pack(side="left", padx=(12, 0))
         self.cleanup_progress = ttk.Progressbar(parent, mode="determinate")
@@ -3905,10 +3909,7 @@ class DesktopApp(tk.Tk):
             self.cleanup_status.set(result.error)
             return
         self._paint_cleanup(result)
-        count = sum(1 for item in result.items if item.candidate)
-        self.cleanup_status.set(
-            f"{count} candidate file(s), {format_size(result.reclaimable)} reclaimable. Results expire after 30 minutes."
-        )
+        self._update_cleanup_selection_status()
 
     def _sync_cleanup_mode_ui(self, result) -> None:
         permanent = getattr(result, "delete_mode", "recycle") == "permanent"
@@ -3980,6 +3981,7 @@ class DesktopApp(tk.Tk):
                     values=("", "", "", "", "Unsure or protected files stay", "", ""),
                 )
         self._sync_cleanup_delete_btn()
+        self._cleanup_scan = result
 
     def _cleanup_tree_click(self, event) -> None:
         tree = self.cleanup_tree
@@ -3999,6 +4001,58 @@ class DesktopApp(tk.Tk):
             values[0] = mark
             tree.item(iid, values=values)
         self._sync_cleanup_delete_btn()
+        self._update_cleanup_selection_status()
+
+    def select_all_cleanup(self) -> None:
+        self._set_cleanup_candidate_checks(True)
+
+    def clear_cleanup_selection(self) -> None:
+        self._set_cleanup_candidate_checks(False)
+
+    def _set_cleanup_candidate_checks(self, checked: bool) -> None:
+        tree = getattr(self, "cleanup_tree", None)
+        if tree is None:
+            return
+        mark = "☑" if checked else "☐"
+        for iid, item in self._cleanup_rows.items():
+            if not getattr(item, "candidate", False):
+                continue
+            path_key = str(item.path)
+            if checked:
+                self._cleanup_checked.add(path_key)
+            else:
+                self._cleanup_checked.discard(path_key)
+            values = list(tree.item(iid, "values"))
+            if values:
+                values[0] = mark
+                tree.item(iid, values=values)
+        self._sync_cleanup_delete_btn()
+        self._update_cleanup_selection_status()
+
+    def _cleanup_selected_stats(self) -> tuple[int, int]:
+        count = 0
+        size = 0
+        for item in self._cleanup_rows.values():
+            if not getattr(item, "candidate", False):
+                continue
+            if str(item.path) not in self._cleanup_checked:
+                continue
+            count += 1
+            size += int(getattr(item, "size", 0) or 0)
+        return count, size
+
+    def _update_cleanup_selection_status(self) -> None:
+        scan = self._cleanup_scan
+        if not self._cleanup_rows and (
+            scan is None or getattr(scan, "error", "") or getattr(scan, "cancelled", False)
+        ):
+            return
+        selected, size = self._cleanup_selected_stats()
+        candidates = sum(1 for item in self._cleanup_rows.values() if getattr(item, "candidate", False))
+        self.cleanup_status.set(
+            f"{selected} of {candidates} candidate file(s) selected, {format_size(size)} selected. "
+            "Results expire 30 minutes after the scan finishes."
+        )
 
     def _sync_cleanup_delete_btn(self) -> None:
         button = getattr(self, "cleanup_delete_btn", None)
@@ -4583,9 +4637,7 @@ class DesktopApp(tk.Tk):
 
     def _post(self, func) -> None:
         alive = self.__dict__.get("_ui_alive")
-        if alive is not None and not alive.is_set():
-            return
-        if self.__dict__.get("_shutting_down"):
+        if alive is None or not alive.is_set() or self.__dict__.get("_shutting_down"):
             return
         try:
             self.after(0, func)

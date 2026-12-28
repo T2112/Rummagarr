@@ -408,6 +408,82 @@ def test_cleanup_tree_does_not_create_a_widget_per_file(desktop):
     assert any(desktop.cleanup_tree.item(iid, "text").startswith("Kept") for iid in folders)
 
 
+def test_cleanup_select_all_and_clear_selection_only_touch_candidates(desktop):
+    from cleanup import CleanupItem, ScanResult
+
+    root = desktop.worker.cfg.complete_dir
+    leftover = root / "Adele - 21"
+    review = root / "Review" / "Adele - 21"
+    items = [
+        CleanupItem(
+            path=leftover / "01.flac",
+            folder=leftover,
+            group="leftover",
+            kind="audio",
+            candidate=True,
+            checked=True,
+            artist="Adele",
+            album="21",
+            reason="Imported",
+            size=1000,
+        ),
+        CleanupItem(
+            path=leftover / "02.flac",
+            folder=leftover,
+            group="leftover",
+            kind="audio",
+            candidate=True,
+            checked=False,
+            artist="Adele",
+            album="21",
+            reason="Imported",
+            size=2000,
+        ),
+        CleanupItem(
+            path=review / "01.flac",
+            folder=review,
+            group="review",
+            kind="audio",
+            candidate=False,
+            checked=False,
+            artist="Adele",
+            album="21",
+            reason="Kept",
+            size=4000,
+        ),
+    ]
+    desktop._paint_cleanup(ScanResult(started_at=time.time(), root=root, items=items, reclaimable=3000))
+    desktop.update_idletasks()
+
+    candidate_paths = {str(items[0].path), str(items[1].path)}
+    kept_path = str(items[2].path)
+    assert desktop._cleanup_checked == {str(items[0].path)}
+    assert "disabled" not in desktop.cleanup_delete_btn.state()
+
+    desktop.clear_cleanup_selection()
+    desktop.update_idletasks()
+    assert desktop._cleanup_checked == set()
+    assert kept_path not in desktop._cleanup_checked
+    assert "disabled" in desktop.cleanup_delete_btn.state()
+    assert "0 of 2 candidate file(s) selected" in desktop.cleanup_status.get()
+    assert "selected" in desktop.cleanup_status.get()
+    for iid, item in desktop._cleanup_rows.items():
+        assert item.candidate
+        assert desktop.cleanup_tree.item(iid, "values")[0] == "☐"
+
+    desktop.select_all_cleanup()
+    desktop.update_idletasks()
+    assert desktop._cleanup_checked == candidate_paths
+    assert kept_path not in desktop._cleanup_checked
+    assert all(item.candidate for item in desktop._cleanup_rows.values())
+    assert "disabled" not in desktop.cleanup_delete_btn.state()
+    assert "2 of 2 candidate file(s) selected" in desktop.cleanup_status.get()
+    assert "3 KB selected" in desktop.cleanup_status.get()
+    for iid, item in desktop._cleanup_rows.items():
+        assert item.candidate
+        assert desktop.cleanup_tree.item(iid, "values")[0] == "☑"
+
+
 def _walk(widget):
     yield widget
     for child in widget.winfo_children():

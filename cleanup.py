@@ -146,10 +146,12 @@ class ScanResult:
     cancelled: bool = False
     reclaimable: int = 0
     delete_mode: str = "recycle"
+    finished_at: float | None = None
 
     def expired(self, now: float | None = None) -> bool:
         stamp = time.time() if now is None else now
-        return (stamp - self.started_at) > SCAN_TTL_SECONDS
+        anchor = self.finished_at if self.finished_at is not None else self.started_at
+        return (stamp - anchor) > SCAN_TTL_SECONDS
 
 
 @dataclass
@@ -1252,6 +1254,7 @@ class CleanupScanner:
             result.error = str(exc) or "Cleanup scan failed"
             return result
         finally:
+            result.finished_at = self._now()
             if self._clients is None:
                 for view in views:
                     view.close()
