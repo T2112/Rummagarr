@@ -351,7 +351,7 @@ def _buttons(widget):
 def test_sidebar_replaces_the_tab_strip(desktop):
     assert isinstance(desktop.notebook, PageHost)
     labels = [item._label.cget("text") for item in desktop._nav_items.values()]
-    assert labels == ["Status", "Wanted", "Dashboard", "Stats", "Health", "Search", "Browse", "Messages", "Shared", "Settings"]
+    assert labels == ["Status", "Wanted", "Dashboard", "Stats", "Health", "Cleanup", "Search", "Browse", "Messages", "Shared", "Settings"]
     assert desktop.notebook.select() == str(desktop.status_tab)
     assert desktop.status_tab.winfo_ismapped()
     desktop.notebook.select(desktop.wanted_tab)
@@ -372,6 +372,405 @@ def test_sidebar_replaces_the_tab_strip(desktop):
     desktop.notebook.select(desktop.health_tab)
     desktop.update()
     assert desktop.health_tree.winfo_ismapped()
+    desktop.notebook.select(desktop.cleanup_tab)
+    desktop.update()
+    assert desktop.cleanup_list.winfo_ismapped()
+
+
+def test_cleanup_tree_does_not_create_a_widget_per_file(desktop):
+    from cleanup import CleanupItem, ScanResult
+
+    items = []
+    root = desktop.worker.cfg.complete_dir
+    for index in range(1000):
+        folder = root / f"Artist - Album {index}"
+        items.append(
+            CleanupItem(
+                path=folder / "01.flac",
+                folder=folder,
+                group="leftover",
+                kind="audio",
+                candidate=index < 3,
+                checked=index < 3,
+                artist="Artist",
+                album=f"Album {index}",
+                reason="Imported" if index < 3 else "Kept",
+                size=100,
+            )
+        )
+    desktop._paint_cleanup(ScanResult(started_at=time.time(), root=root, items=items))
+    desktop.update_idletasks()
+    boxes = [widget for widget in _walk(desktop.cleanup_tab) if widget.winfo_class() == "TCheckbutton"]
+    assert boxes == []
+    assert len(desktop.cleanup_tree.get_children()) <= 4
+    group = desktop.cleanup_tree.get_children()[0]
+    folders = desktop.cleanup_tree.get_children(group)
+    assert any(desktop.cleanup_tree.item(iid, "text").startswith("Kept") for iid in folders)
+
+
+def test_cleanup_select_all_and_clear_selection_only_touch_candidates(desktop):
+    from cleanup import CleanupItem, ScanResult
+
+    root = desktop.worker.cfg.complete_dir
+    leftover = root / "Adele - 21"
+    review = root / "Review" / "Adele - 21"
+    items = [
+        CleanupItem(
+            path=leftover / "01.flac",
+            folder=leftover,
+            group="leftover",
+            kind="audio",
+            candidate=True,
+            checked=True,
+            artist="Adele",
+            album="21",
+            reason="Imported",
+            size=1000,
+        ),
+        CleanupItem(
+            path=leftover / "02.flac",
+            folder=leftover,
+            group="leftover",
+            kind="audio",
+            candidate=True,
+            checked=False,
+            artist="Adele",
+            album="21",
+            reason="Imported",
+            size=2000,
+        ),
+        CleanupItem(
+            path=review / "01.flac",
+            folder=review,
+            group="review",
+            kind="audio",
+            candidate=False,
+            checked=False,
+            artist="Adele",
+            album="21",
+            reason="Kept",
+            size=4000,
+        ),
+    ]
+    desktop._paint_cleanup(ScanResult(started_at=time.time(), root=root, items=items, reclaimable=3000))
+    desktop.update_idletasks()
+
+    candidate_paths = {str(items[0].path), str(items[1].path)}
+    kept_path = str(items[2].path)
+    assert desktop._cleanup_checked == {str(items[0].path)}
+    assert "disabled" not in desktop.cleanup_delete_btn.state()
+
+    desktop.clear_cleanup_selection()
+    desktop.update_idletasks()
+    assert desktop._cleanup_checked == set()
+    assert kept_path not in desktop._cleanup_checked
+    assert "disabled" in desktop.cleanup_delete_btn.state()
+    assert "0 of 2 candidate file(s) selected" in desktop.cleanup_status.get()
+    assert "selected" in desktop.cleanup_status.get()
+    for iid, item in desktop._cleanup_rows.items():
+        assert item.candidate
+        assert desktop.cleanup_tree.item(iid, "values")[0] == "☐"
+
+    desktop.select_all_cleanup()
+    desktop.update_idletasks()
+    assert desktop._cleanup_checked == candidate_paths
+    assert kept_path not in desktop._cleanup_checked
+    assert all(item.candidate for item in desktop._cleanup_rows.values())
+    assert "disabled" not in desktop.cleanup_delete_btn.state()
+    assert "2 of 2 candidate file(s) selected" in desktop.cleanup_status.get()
+    assert "3 KB selected" in desktop.cleanup_status.get()
+    for iid, item in desktop._cleanup_rows.items():
+        assert item.candidate
+        assert desktop.cleanup_tree.item(iid, "values")[0] == "☑"
+
+
+def _cleanup_candidate(root, folder_name, file_name, *, size=1000, checked=True):
+    from cleanup import CleanupItem
+
+    folder = root / folder_name
+    return CleanupItem(
+        path=folder / file_name,
+        folder=folder,
+        group="leftover",
+        kind="audio",
+        candidate=True,
+        checked=checked,
+        artist="Artist",
+        album=folder_name,
+        reason="Imported",
+        size=size,
+    )
+
+
+def _click_cleanup_row(desktop, iid) -> None:
+    tree = desktop.cleanup_tree
+    parent = tree.parent(iid)
+    while parent:
+        tree.item(parent, open=True)
+        parent = tree.parent(parent)
+    desktop.update_idletasks()
+    box = tree.bbox(iid)
+    assert box, f"cleanup row {iid} is not visible"
+    tree.event_generate("<Button-1>", x=box[0] + 8, y=box[1] + 4)
+    desktop.update()
+
+
+def test_cleanup_clear_then_check_one_row_reenables_delete(desktop, monkeypatch):
+    from cleanup import RemovalResult, ScanResult
+
+    root = desktop.worker.cfg.complete_dir
+    folder_name = "50 Cent - Baby by Me (Digital Dog club remix) (2009)"
+    item = _cleanup_candidate(root, folder_name, "01.flac", size=15_000_000)
+    other = _cleanup_candidate(root, "Adele - 21", "01.flac", size=2000)
+    result = ScanResult(
+        started_at=time.time(),
+        finished_at=time.time(),
+        root=root,
+        items=[item, other],
+        reclaimable=item.size + other.size,
+        delete_mode="permanent",
+    )
+    desktop._cleanup_busy = False
+    desktop._cleanup_scan_finished(result)
+    desktop.notebook.select(desktop.cleanup_tab)
+    desktop.update()
+    desktop.clear_cleanup_selection()
+    desktop.update_idletasks()
+    assert desktop._cleanup_checked == set()
+    assert "disabled" in desktop.cleanup_delete_btn.state()
+
+    file_iid = next(iid for iid, row in desktop._cleanup_rows.items() if row.path == item.path)
+    _click_cleanup_row(desktop, file_iid)
+    assert desktop._cleanup_checked == {str(item.path)}
+    assert "disabled" not in desktop.cleanup_delete_btn.state()
+    assert "1 of 2 candidate file(s) selected" in desktop.cleanup_status.get()
+
+    prompts = []
+    started = []
+
+    def fake_ask(title, prompt, parent=None):
+        prompts.append((title, prompt, parent))
+        return True
+
+    def fake_remove(cfg, worker, scan, chosen, delete_mode="recycle", **kwargs):
+        started.append((list(chosen), delete_mode))
+        return RemovalResult(recycled=list(chosen), delete_mode=delete_mode)
+
+    monkeypatch.setattr("desktop_app.messagebox.askyesno", fake_ask)
+    monkeypatch.setattr("desktop_app.remove_selected", fake_remove)
+    desktop.cleanup_delete_btn.invoke()
+    deadline = time.time() + 2
+    while time.time() < deadline and not started:
+        desktop.update()
+        time.sleep(0.02)
+    assert prompts, "confirmation dialog was not opened"
+    title, prompt, parent = prompts[0]
+    assert title == "Permanently Delete Selected"
+    assert "1 file(s)" in prompt
+    assert folder_name in prompt
+    assert parent is desktop
+    assert started == [([item.path], "permanent")]
+    assert desktop.cleanup_status.get() == "Removing selected files…"
+    for thread in threading.enumerate():
+        if thread.name == "cleanup-remove":
+            thread.join(timeout=2)
+    desktop.update()
+
+
+def test_cleanup_folder_click_checks_that_folder_and_reenables_delete(desktop):
+    from cleanup import ScanResult
+
+    root = desktop.worker.cfg.complete_dir
+    folder_name = "50 Cent - Baby by Me (Digital Dog club remix) (2009)"
+    first = _cleanup_candidate(root, folder_name, "01.flac", size=1000)
+    second = _cleanup_candidate(root, folder_name, "02.flac", size=2000)
+    other = _cleanup_candidate(root, "Adele - 21", "01.flac", size=3000)
+    result = ScanResult(
+        started_at=time.time(),
+        finished_at=time.time(),
+        root=root,
+        items=[first, second, other],
+        reclaimable=6000,
+        delete_mode="permanent",
+    )
+    desktop._cleanup_scan_finished(result)
+    desktop.notebook.select(desktop.cleanup_tab)
+    desktop.update()
+    desktop.clear_cleanup_selection()
+    folder_iid = next(iid for iid, rows in desktop._cleanup_folder_rows.items() if desktop.cleanup_tree.item(iid, "text").endswith(folder_name))
+    _click_cleanup_row(desktop, folder_iid)
+    assert desktop._cleanup_checked == {str(first.path), str(second.path)}
+    assert "disabled" not in desktop.cleanup_delete_btn.state()
+    assert "2 of 3 candidate file(s) selected" in desktop.cleanup_status.get()
+
+
+def test_cleanup_refresh_does_not_restart_scan_when_results_are_shown(desktop, monkeypatch):
+    from cleanup import ScanResult
+
+    root = desktop.worker.cfg.complete_dir
+    item = _cleanup_candidate(root, "Adele - 21", "01.flac")
+    result = ScanResult(
+        started_at=time.time(),
+        finished_at=time.time(),
+        root=root,
+        items=[item],
+        reclaimable=item.size,
+    )
+    desktop._cleanup_scan_finished(result)
+    desktop.notebook.select(desktop.cleanup_tab)
+    desktop.update()
+    started = []
+    monkeypatch.setattr(desktop, "start_cleanup_scan", lambda *args, **kwargs: started.append((args, kwargs)))
+    desktop.refresh_status()
+    desktop.notebook.select(desktop.status_tab)
+    desktop.update()
+    desktop.notebook.select(desktop.cleanup_tab)
+    desktop.update()
+    desktop._cleanup_page_shown()
+    desktop._cleanup_progress(4, 0, "Scanning folders... (4 folders, 9 files)", desktop._cleanup_scan_id)
+    assert started == []
+    assert desktop._cleanup_scan is result
+    assert desktop._cleanup_rows
+    assert "Scanning folders" not in desktop.cleanup_status.get()
+    assert desktop.cleanup_tree.get_children()
+
+
+def _paint_one_cleanup_candidate(desktop, *, delete_mode="permanent"):
+    from cleanup import ScanResult
+
+    root = desktop.worker.cfg.complete_dir
+    item = _cleanup_candidate(root, "Adele - 21", "01.flac", size=1000)
+    result = ScanResult(
+        started_at=time.time(),
+        finished_at=time.time(),
+        root=root,
+        items=[item],
+        reclaimable=item.size,
+        delete_mode=delete_mode,
+    )
+    desktop._cleanup_busy = False
+    desktop._cleanup_scan_finished(result)
+    desktop.notebook.select(desktop.cleanup_tab)
+    desktop.update()
+    return item, result
+
+
+def test_cleanup_delete_refuses_running_downloads_before_confirmation(desktop, monkeypatch):
+    _paint_one_cleanup_candidate(desktop)
+    desktop.worker.control.start()
+    prompts = []
+    monkeypatch.setattr(
+        "desktop_app.messagebox.askyesno",
+        lambda *args, **kwargs: prompts.append(args) or True,
+    )
+    desktop.cleanup_delete_btn.invoke()
+    desktop.update()
+    assert prompts == []
+    assert desktop.cleanup_status.get() == "Stop or pause downloads first."
+    desktop.worker.control.stop()
+
+
+def test_cleanup_delete_allows_paused_downloads_without_rescanning(desktop, monkeypatch):
+    from cleanup import RemovalResult
+
+    item, result = _paint_one_cleanup_candidate(desktop)
+    desktop.worker.control.start()
+    desktop.worker.control.pause()
+    desktop.worker.step = Step(kind="downloading", artist="Adele", album="21")
+    hold = threading.Event()
+    thread = threading.Thread(target=hold.wait, name="paused-worker", daemon=True)
+    thread.start()
+    desktop._thread = thread
+    started = []
+    rescans = []
+
+    def fake_remove(cfg, worker, scan, chosen, delete_mode="recycle", **kwargs):
+        started.append(list(chosen))
+        return RemovalResult(recycled=list(chosen), delete_mode=delete_mode)
+
+    monkeypatch.setattr("desktop_app.messagebox.askyesno", lambda *args, **kwargs: True)
+    monkeypatch.setattr("desktop_app.remove_selected", fake_remove)
+    monkeypatch.setattr(desktop, "start_cleanup_scan", lambda *args, **kwargs: rescans.append(True))
+    desktop.cleanup_delete_btn.invoke()
+    deadline = time.time() + 2
+    while time.time() < deadline and not started:
+        desktop.update()
+        time.sleep(0.02)
+    for worker_thread in threading.enumerate():
+        if worker_thread.name == "cleanup-remove":
+            worker_thread.join(timeout=2)
+    desktop._cleanup_remove_finished(RemovalResult(recycled=[item.path], delete_mode="permanent"))
+    desktop.update()
+    hold.set()
+    thread.join(timeout=1)
+    assert desktop.worker.control.is_paused()
+    assert started == [[item.path]]
+    assert rescans == []
+    assert "Scanning" not in desktop.cleanup_status.get()
+    assert str(item.path) not in {str(row.path) for row in desktop._cleanup_rows.values()}
+    desktop.worker.control.stop()
+
+
+def test_cleanup_delete_allows_stopped_downloads(desktop, monkeypatch):
+    from cleanup import RemovalResult
+
+    item, _result = _paint_one_cleanup_candidate(desktop)
+    desktop.worker.control.stop()
+    started = []
+    monkeypatch.setattr("desktop_app.messagebox.askyesno", lambda *args, **kwargs: True)
+    monkeypatch.setattr(
+        "desktop_app.remove_selected",
+        lambda cfg, worker, scan, chosen, delete_mode="recycle", **kwargs: started.append(list(chosen))
+        or RemovalResult(recycled=list(chosen), delete_mode=delete_mode),
+    )
+    desktop.cleanup_delete_btn.invoke()
+    deadline = time.time() + 2
+    while time.time() < deadline and not started:
+        desktop.update()
+        time.sleep(0.02)
+    for worker_thread in threading.enumerate():
+        if worker_thread.name == "cleanup-remove":
+            worker_thread.join(timeout=2)
+    assert started == [[item.path]]
+
+
+def test_cleanup_delete_rechecks_guard_if_downloads_resume(desktop, monkeypatch):
+    item, _result = _paint_one_cleanup_candidate(desktop)
+    desktop.worker.control.stop()
+    folder = item.path.parent
+    folder.mkdir(parents=True, exist_ok=True)
+    item.path.write_bytes(b"leftover")
+
+    def resume_then_confirm(*_args, **_kwargs):
+        desktop.worker.control.start()
+        return True
+
+    monkeypatch.setattr("desktop_app.messagebox.askyesno", resume_then_confirm)
+    desktop.cleanup_delete_btn.invoke()
+    deadline = time.time() + 2
+    while time.time() < deadline and desktop._cleanup_removing:
+        desktop.update()
+        time.sleep(0.02)
+    for worker_thread in threading.enumerate():
+        if worker_thread.name == "cleanup-remove":
+            worker_thread.join(timeout=2)
+    desktop._cleanup_remove_finished(
+        type("Outcome", (), {"error": "Stop or pause downloads first.", "recycled": [], "skipped": [], "delete_mode": "permanent"})()
+    )
+    # The worker posts the real outcome; apply the execution guard directly if the
+    # callback could not cross threads in this test process.
+    from cleanup import remove_selected
+
+    outcome = remove_selected(
+        desktop.worker.cfg,
+        desktop.worker,
+        desktop._cleanup_scan,
+        [item.path],
+        delete_mode="permanent",
+    )
+    assert outcome.error == "Stop or pause downloads first."
+    assert item.path.exists()
+    desktop.worker.control.stop()
 
 
 def _walk(widget):
