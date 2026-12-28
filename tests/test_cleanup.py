@@ -1409,6 +1409,68 @@ def test_filtered_album_without_artist_uses_artist_map(tmp_path):
     worker.close()
 
 
+def test_paused_downloads_allow_removal_even_with_leftover_step(tmp_path, monkeypatch):
+    worker, leftover, client, result, _folder = _ready_removal(tmp_path, monkeypatch, recycle=False)
+    worker.control.start()
+    worker.control.pause()
+    worker.step = Step(kind="downloading", artist="Adele", album="21")
+    hold = threading.Event()
+    thread = threading.Thread(target=hold.wait, daemon=True)
+    thread.start()
+    assert worker.control.is_paused()
+    assert thread.is_alive()
+    outcome = remove_selected(
+        worker.cfg,
+        worker,
+        result,
+        [leftover],
+        clients={"Home": client},
+        now=future_now,
+        delete_mode="permanent",
+    )
+    hold.set()
+    thread.join(timeout=1)
+    assert outcome.error == ""
+    assert not leftover.exists()
+    worker.close()
+
+
+def test_stopped_downloads_allow_removal(tmp_path, monkeypatch):
+    worker, leftover, client, result, _folder = _ready_removal(tmp_path, monkeypatch, recycle=False)
+    worker.control.stop()
+    worker.step = Step(kind="idle")
+    outcome = remove_selected(
+        worker.cfg,
+        worker,
+        result,
+        [leftover],
+        clients={"Home": client},
+        now=future_now,
+        delete_mode="permanent",
+    )
+    assert outcome.error == ""
+    assert not leftover.exists()
+    worker.close()
+
+
+def test_running_downloads_refuse_removal(tmp_path, monkeypatch):
+    worker, leftover, client, result, _folder = _ready_removal(tmp_path, monkeypatch, recycle=False)
+    worker.control.start()
+    worker.step = Step(kind="downloading", artist="Adele", album="21")
+    outcome = remove_selected(
+        worker.cfg,
+        worker,
+        result,
+        [leftover],
+        clients={"Home": client},
+        now=future_now,
+        delete_mode="permanent",
+    )
+    assert outcome.error == "Stop or pause downloads first."
+    assert leftover.exists()
+    worker.close()
+
+
 def test_duplicate_artist_names_fail_closed(tmp_path):
     worker = make_worker(tmp_path)
     folder = worker.cfg.complete_dir / "Adele - 21"

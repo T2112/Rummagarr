@@ -41,7 +41,7 @@ from bridge_net import (
     url_host_is_local,
     windows_firewall_prompt,
 )
-from cleanup import CleanupScanner, format_size, remove_selected
+from cleanup import CleanupScanner, format_size, removal_lock_reason, remove_selected
 from library_report import (
     delete_inside,
     format_summary,
@@ -4229,6 +4229,11 @@ class DesktopApp(tk.Tk):
         if not chosen:
             log.warning("Cleanup delete refused: no selected candidate files")
             self.cleanup_status.set("Select at least one file.")
+            return
+        lock = removal_lock_reason(self.worker, self.worker.cfg)
+        if lock:
+            log.warning("Cleanup delete refused: %s", lock)
+            self.cleanup_status.set(lock)
             return
         delete_mode = getattr(scan, "delete_mode", "recycle") or "recycle"
         if delete_mode == "permanent":

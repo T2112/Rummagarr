@@ -731,6 +731,9 @@ def worker_holds_scan_root(worker) -> bool:
 
 
 def current_album_folder_names(worker) -> set[str]:
+    control = getattr(worker, "control", None)
+    if control is not None and (control.is_paused() or control.is_stopped()):
+        return set()
     step = getattr(worker, "step", None)
     kind = str(getattr(step, "kind", "") or "")
     if kind not in _BUSY_STEPS:
@@ -750,7 +753,10 @@ def removal_lock_reason(worker, cfg) -> str:
         return "Stop or pause downloads first."
     step = getattr(worker, "step", None)
     kind = str(getattr(step, "kind", "") or "")
-    if kind in _BUSY_STEPS:
+    # Pause and stop leave the current step in place. A leftover queued or
+    # downloading step is not active work once downloads are paused or stopped.
+    # An in-flight transfer is still refused below.
+    if kind == "converting":
         return "Stop or pause downloads first."
     if getattr(worker, "active_transfers", None) or getattr(worker, "manual_transfers", None):
         return "A download is still active."
